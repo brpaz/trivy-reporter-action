@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1 - 2027-01-01
+
+### What's Changed
+
+#### ⚠️ Maintenance
+
+- docs: update README and CONTRIBUTING, add security policy @brpaz (#13)
+
+**Full Changelog**: https://github.com/brpaz/trivy-reporter-action/compare/0.3.0...v0.3.1
+
 ## 0.3.0 - 2027-01-01
 
 ### What's Changed
