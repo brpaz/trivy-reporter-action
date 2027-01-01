@@ -12,7 +12,7 @@ inputs:
     required: false
     default: 'trivy-report.json'
   issue-title:
-    description: 'The title of the GitHub Issue to create or update'
+    description: 'The title of the GitHub Issue. In per-cve mode it separates the issues of different scans'
     required: false
     default: 'Trivy Security Report'
   github-token:
@@ -26,10 +26,42 @@ inputs:
     description: "Issue creation mode: 'single' for one consolidated report, 'per-cve' for separate issues per vulnerability"
     required: false
     default: 'single'
+  severity-threshold:
+    description: 'Lowest severity to report: CRITICAL, HIGH, MEDIUM, LOW or UNKNOWN'
+    required: false
+    default: 'UNKNOWN'
+  ignore-unfixed:
+    description: 'Ignore vulnerabilities without a fixed version'
+    required: false
+    default: 'false'
+  fail-on:
+    description: 'Fail the step when a reported finding has this severity or higher'
+    required: false
+    default: ''
+  assignees:
+    description: 'Comma-separated list of users to assign to the issue'
+    required: false
+    default: ''
+  pr-comment:
+    description: 'On pull request events, comment on the pull request instead of managing issues'
+    required: false
+    default: 'false'
 
 outputs:
   issue-url:
     description: 'The URL of the created or updated GitHub Issue containing the Trivy report'
+  total-count:
+    description: 'Number of reported findings'
+  critical-count:
+    description: 'Number of CRITICAL findings'
+  high-count:
+    description: 'Number of HIGH findings'
+  medium-count:
+    description: 'Number of MEDIUM findings'
+  low-count:
+    description: 'Number of LOW findings'
+  unknown-count:
+    description: 'Number of UNKNOWN findings'
 
 runs:
   using: node24

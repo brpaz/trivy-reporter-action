@@ -35,3 +35,21 @@ jobs:
           branch: main
           commit_message: "chore(release): [skip-ci] ${{ github.event.release.tag_name }}"
           file_pattern: CHANGELOG.md package.json
+
+      # Lets workflows follow the latest release of a major version
+      - name: Move major version tag
+        if: github.event_name == 'release' && !github.event.release.prerelease
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${TAG#v}"
+          major="${version%%.*}"
+          git fetch --tags
+          latest=$(git tag --list "$major.*" "v$major.*" | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          if [ "$version" != "$latest" ]; then
+            echo "Not moving v$major: $latest is newer than $version"
+            exit 0
+          fi
+          major="v$major"
+          git tag --force "$major" "refs/tags/$TAG"
+          git push --force origin "refs/tags/$major"

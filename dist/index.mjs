@@ -9,6 +9,7 @@ import * as events from "events";
 import "child_process";
 import "timers";
 import * as fs from "fs/promises";
+import { gunzipSync, gzipSync } from "zlib";
 // \0rolldown/runtime.js
 var __create = Object.create;
 var __defProp = Object.defineProperty;
@@ -16518,7 +16519,7 @@ var Summary = class {
 		return this.addRaw(element).addEOL();
 	}
 };
-new Summary();
+const summary = new Summary();
 const { chmod, copyFile, lstat, mkdir, open, readdir, rename, rm, rmdir, stat, symlink, unlink } = fs$1.promises;
 process.platform;
 fs$1.constants.O_RDONLY;
@@ -16555,6 +16556,32 @@ function getInput(name, options) {
 	if (options && options.required && !val) throw new Error(`Input required and not supplied: ${name}`);
 	if (options && options.trimWhitespace === false) return val;
 	return val.trim();
+}
+/**
+* Gets the input value of the boolean type in the YAML 1.2 "core schema" specification.
+* Support boolean input list: `true | True | TRUE | false | False | FALSE` .
+* The return value is also in boolean type.
+* ref: https://yaml.org/spec/1.2/spec.html#id2804923
+*
+* @param     name     name of the input to get
+* @param     options  optional. See InputOptions.
+* @returns   boolean
+*/
+function getBooleanInput(name, options) {
+	const trueValue = [
+		"true",
+		"True",
+		"TRUE"
+	];
+	const falseValue = [
+		"false",
+		"False",
+		"FALSE"
+	];
+	const val = getInput(name, options);
+	if (trueValue.includes(val)) return true;
+	if (falseValue.includes(val)) return false;
+	throw new TypeError(`Input does not meet YAML 1.2 "Core Schema" specification: ${name}\nSupport boolean input list: \`true | True | TRUE | false | False | FALSE\``);
 }
 /**
 * Sets the value of an output.
@@ -20173,13 +20200,91 @@ function getOctokit(token, options, ...additionalPlugins) {
 	return new (GitHub.plugin(...additionalPlugins))(getOctokitOptions(token, options));
 }
 // src/trivy.ts
+const SEVERITIES = [
+	"CRITICAL",
+	"HIGH",
+	"MEDIUM",
+	"LOW",
+	"UNKNOWN"
+];
+function toSeverity(value) {
+	const upper = value?.toUpperCase();
+	return SEVERITIES.find((s) => s === upper) ?? "UNKNOWN";
+}
+function meetsThreshold(severity, threshold) {
+	return SEVERITIES.indexOf(severity) <= SEVERITIES.indexOf(threshold);
+}
+function countBySeverity(findings) {
+	const counts = {
+		CRITICAL: 0,
+		HIGH: 0,
+		MEDIUM: 0,
+		LOW: 0,
+		UNKNOWN: 0
+	};
+	for (const finding of findings) counts[finding.severity]++;
+	return counts;
+}
+/**
+* Flatten a report into the findings that pass the filter
+*/
+function getFindings(report, { severityThreshold = "UNKNOWN", ignoreUnfixed = false } = {}) {
+	return report.Results.flatMap((result) => {
+		const location = {
+			target: result.Target,
+			type: result.Type ?? "",
+			class: result.Class ?? ""
+		};
+		const vulnerabilities = (result.Vulnerabilities ?? []).filter((v) => !ignoreUnfixed || v.FixedVersion).map((v) => ({
+			...location,
+			kind: "vulnerability",
+			id: v.VulnerabilityID,
+			severity: toSeverity(v.Severity),
+			title: v.Title ?? "",
+			description: v.Description ?? "",
+			references: v.References ?? [],
+			primaryUrl: v.PrimaryURL,
+			cweIds: v.CweIDs,
+			publishedDate: v.PublishedDate,
+			lastModifiedDate: v.LastModifiedDate,
+			pkgName: v.PkgName,
+			installedVersion: v.InstalledVersion,
+			fixedVersion: v.FixedVersion
+		}));
+		const misconfigurations = (result.Misconfigurations ?? []).filter((m) => !m.Status || m.Status === "FAIL").map((m) => ({
+			...location,
+			kind: "misconfiguration",
+			id: m.ID,
+			severity: toSeverity(m.Severity),
+			title: m.Title ?? "",
+			description: m.Message ?? m.Description ?? "",
+			references: m.References ?? [],
+			primaryUrl: m.PrimaryURL,
+			resolution: m.Resolution
+		}));
+		const secrets = (result.Secrets ?? []).map((s) => ({
+			...location,
+			kind: "secret",
+			id: s.RuleID,
+			severity: toSeverity(s.Severity),
+			title: s.Title ?? "",
+			description: s.Title ?? "",
+			references: [],
+			line: s.StartLine
+		}));
+		return [
+			...vulnerabilities,
+			...misconfigurations,
+			...secrets
+		];
+	}).filter((f) => meetsThreshold(f.severity, severityThreshold));
+}
 /**
 * This function is responsible for parsing the Trivy report and return a structure with it´s output.
 */
 async function parseTrivyReport(reportPath) {
 	try {
-		const fileContents = await fs.readFile(reportPath, "utf-8");
-		const report = JSON.parse(fileContents);
+		const report = JSON.parse(await fs.readFile(reportPath, "utf-8"));
 		if (!report.Results) {
 			if (!report.SchemaVersion) throw new Error("Invalid Trivy report: missing Results field");
 			return {
@@ -20191,415 +20296,389 @@ async function parseTrivyReport(reportPath) {
 		return report;
 	} catch (error) {
 		if (error instanceof Error) {
-			if ("code" in error && error.code === "ENOENT") throw new Error(`Trivy report file not found: ${reportPath}`, { cause: error });
-			if (error.name === "SyntaxError") throw new Error(`Invalid JSON in Trivy report file: ${reportPath}`, { cause: error });
-			throw new Error(`Failed to parse Trivy report: ${error.message}`, { cause: error });
+			let message = `Failed to parse Trivy report: ${error.message}`;
+			if ("code" in error && error.code === "ENOENT") message = `Trivy report file not found: ${reportPath}`;
+			else if (error.name === "SyntaxError") message = `Invalid JSON in Trivy report file: ${reportPath}`;
+			throw new Error(message, { cause: error });
 		}
 		throw error;
 	}
 }
-// src/issue.ts
-const MAX_ISSUE_BODY_SIZE = 6e4;
-const MAX_ISSUE_TITLE_LENGTH = 256;
-/**
-* Open issues from bots and people attached to the repository, whichever token
-* created them. Outsiders must not be able to pose as the report.
-*/
-async function listOpenIssues(octokit, owner, repo) {
-	return (await octokit.paginate(octokit.rest.issues.listForRepo, {
-		owner,
-		repo,
-		state: "open",
-		per_page: 100
-	})).filter((i) => !i.pull_request && (i.user?.type === "Bot" || [
-		"OWNER",
-		"MEMBER",
-		"COLLABORATOR"
-	].includes(i.author_association ?? "")));
+// src/report.ts
+const MAX_BODY_SIZE = 6e4;
+const EMOJI = {
+	CRITICAL: "🔴",
+	HIGH: "🟠",
+	MEDIUM: "🟡",
+	LOW: "🟢",
+	UNKNOWN: "⚪"
+};
+function escape(text) {
+	return text.replace(/</g, "&lt;").replace(/@(?=\w)/g, "@​");
 }
-function isReport(issue) {
-	return /\[Trivy\]\(https:\/\/trivy\.dev\/\)|^# 🔒 Trivy Security Report/u.test(issue.body ?? "");
+const isUrl = (value) => /^https?:\/\/[^\s<>()]+$/.test(value);
+function cell(value, fallback = "N/A") {
+	return escape(String(value || fallback).replace(/\s*[\r\n]+\s*/g, " ")).replace(/\|/g, "\\|");
 }
-function cell(value) {
-	return value.replace(/\s*[\r\n]+\s*/g, " ").replace(/\|/g, "\\|");
+function truncate(text, maxLength) {
+	return text.length <= maxLength ? text : `${text.slice(0, maxLength)}...`;
 }
-/**
-* Count vulnerabilities by severity
-*/
-function countBySeverity(report) {
-	const counts = {
-		CRITICAL: 0,
-		HIGH: 0,
-		MEDIUM: 0,
-		LOW: 0,
-		UNKNOWN: 0
-	};
-	for (const result of report.Results) {
-		if (!result.Vulnerabilities) continue;
-		for (const vuln of result.Vulnerabilities) {
-			const severity = vuln.Severity?.toUpperCase() || "UNKNOWN";
-			if (severity in counts) counts[severity]++;
-			else counts.UNKNOWN++;
-		}
+function limitSize(markdown, maxSize) {
+	if (markdown.length <= maxSize) return markdown;
+	return markdown.slice(0, maxSize - 133) + "\n\n---\n\n⚠️ **Note:** This report was truncated due to size limitations. Please check the full Trivy report file for complete details.\n";
+}
+function table(headers, rows) {
+	const line = (cells) => `| ${cells.join(" | ")} |\n`;
+	return line(headers) + line(headers.map(() => "---")) + rows.map((row) => line(row)).join("");
+}
+function link(finding) {
+	return finding.primaryUrl && isUrl(finding.primaryUrl) ? `[${cell(finding.id)}](${finding.primaryUrl})` : cell(finding.id);
+}
+const SECTIONS = {
+	vulnerability: {
+		headers: [
+			"Package",
+			"Vulnerability ID",
+			"Installed Version",
+			"Fixed Version",
+			"Description"
+		],
+		row: (f) => [
+			cell(f.pkgName),
+			link(f),
+			cell(f.installedVersion),
+			cell(f.fixedVersion, "Not Available"),
+			cell(truncate(f.description || f.title, 100), "No description available")
+		]
+	},
+	misconfiguration: {
+		headers: [
+			"Check",
+			"Title",
+			"Message",
+			"Resolution"
+		],
+		row: (f) => [
+			link(f),
+			cell(f.title),
+			cell(truncate(f.description, 100)),
+			cell(truncate(f.resolution ?? "", 100))
+		]
+	},
+	secret: {
+		headers: [
+			"Rule",
+			"Title",
+			"Line"
+		],
+		row: (f) => [
+			link(f),
+			cell(f.title),
+			cell(f.line)
+		]
 	}
-	return counts;
+};
+const HEADINGS = {
+	vulnerability: "Vulnerabilities",
+	misconfiguration: "Misconfigurations",
+	secret: "Secrets"
+};
+function footer() {
+	return `---\n\n*Report generated on: ${(/* @__PURE__ */ new Date()).toISOString()}*\n\n*Powered by [Trivy](https://trivy.dev/)*\n`;
 }
 /**
-* Get total vulnerability count
+* Report covering all findings, grouped by target, kind and severity
 */
-function getTotalCount(counts) {
-	return counts.CRITICAL + counts.HIGH + counts.MEDIUM + counts.LOW + counts.UNKNOWN;
-}
-/**
-* Group vulnerabilities by severity
-*/
-function groupBySeverity(vulnerabilities) {
-	const groups = /* @__PURE__ */ new Map();
-	for (const severity of [
-		"CRITICAL",
-		"HIGH",
-		"MEDIUM",
-		"LOW",
-		"UNKNOWN"
-	]) groups.set(severity, []);
-	for (const vuln of vulnerabilities) {
-		const severity = vuln.Severity?.toUpperCase() || "UNKNOWN";
-		const group = groups.get(severity);
-		if (group) group.push(vuln);
-		else groups.get("UNKNOWN").push(vuln);
-	}
-	return groups;
-}
-/**
-* Truncate text to specified length with ellipsis
-*/
-function truncateText(text, maxLength) {
-	if (!text || text.length <= maxLength) return text || "N/A";
-	return text.substring(0, maxLength) + "...";
-}
-/**
-* Generate markdown table for vulnerabilities of a specific severity
-*/
-function generateVulnerabilityTable(vulnerabilities) {
-	if (vulnerabilities.length === 0) return "";
-	let table = "\n| Package | Vulnerability ID | Installed Version | Fixed Version | Description |\n";
-	table += "|---------|------------------|-------------------|---------------|-------------|\n";
-	for (const vuln of vulnerabilities) {
-		const vulnId = vuln.PrimaryURL ? `[${vuln.VulnerabilityID}](${vuln.PrimaryURL})` : vuln.VulnerabilityID;
-		const pkgName = vuln.PkgName || "N/A";
-		const installedVersion = vuln.InstalledVersion || "N/A";
-		const fixedVersion = vuln.FixedVersion || "Not Available";
-		const description = truncateText(vuln.Description || vuln.Title || "No description available", 100);
-		table += `| ${pkgName} | ${vulnId} | ${installedVersion} | ${fixedVersion} | ${cell(description)} |\n`;
-	}
-	return table;
-}
-/**
-* Aggregate vulnerabilities by VulnerabilityID across all results
-*/
-function aggregateVulnerabilities(trivyReport) {
-	const aggregated = /* @__PURE__ */ new Map();
-	for (const result of trivyReport.Results) {
-		if (!result.Vulnerabilities) continue;
-		for (const vuln of result.Vulnerabilities) {
-			const vulnId = vuln.VulnerabilityID;
-			if (!aggregated.has(vulnId)) aggregated.set(vulnId, {
-				vulnerabilityId: vulnId,
-				severity: vuln.Severity || "UNKNOWN",
-				title: vuln.Title || "",
-				description: vuln.Description || "",
-				references: vuln.References || [],
-				primaryUrl: vuln.PrimaryURL,
-				cweIds: vuln.CweIDs,
-				publishedDate: vuln.PublishedDate,
-				lastModifiedDate: vuln.LastModifiedDate,
-				occurrences: []
-			});
-			aggregated.get(vulnId).occurrences.push({
-				target: result.Target,
-				pkgName: vuln.PkgName,
-				installedVersion: vuln.InstalledVersion,
-				fixedVersion: vuln.FixedVersion,
-				type: result.Type,
-				class: result.Class
-			});
-		}
-	}
-	return aggregated;
-}
-/**
-* Search for an existing CVE issue by vulnerability ID
-*/
-async function findExistingCveIssue(octokit, owner, repo, vulnId) {
-	const titlePrefix = `[Security] ${vulnId}:`;
-	const existingIssue = (await listOpenIssues(octokit, owner, repo)).find((issue) => issue.title.startsWith(titlePrefix) && isReport(issue));
-	return existingIssue ? existingIssue.number : null;
-}
-/**
-* Generate markdown report for a single CVE
-*/
-function generateCveMarkdownReport(vuln) {
-	const timestamp = (/* @__PURE__ */ new Date()).toISOString();
-	let markdown = `# ${{
-		CRITICAL: "🔴",
-		HIGH: "🟠",
-		MEDIUM: "🟡",
-		LOW: "🟢",
-		UNKNOWN: "⚪"
-	}[vuln.severity.toUpperCase()] || "⚪"} ${vuln.severity.toUpperCase()} Severity\n\n`;
-	markdown += `## Vulnerability: ${vuln.vulnerabilityId}\n\n`;
-	markdown += "### 📋 Description\n\n";
-	markdown += `${vuln.description || "No description available"}\n\n`;
-	if (vuln.title && vuln.title !== vuln.description) markdown += `**Title:** ${vuln.title}\n\n`;
-	if (vuln.cweIds && vuln.cweIds.length > 0) markdown += `**CWE IDs:** ${vuln.cweIds.join(", ")}\n\n`;
-	if (vuln.references && vuln.references.length > 0) {
-		markdown += "### 🔗 References\n\n";
-		for (const ref of vuln.references.slice(0, 10)) markdown += `- ${ref}\n`;
-		if (vuln.references.length > 10) markdown += `\n*... and ${vuln.references.length - 10} more references*\n`;
-		markdown += "\n";
-	}
-	markdown += "### 📦 Affected Packages\n\n";
-	markdown += "| Target | Package | Installed Version | Fixed Version | Type | Class |\n";
-	markdown += "|--------|---------|-------------------|---------------|------|-------|\n";
-	for (const occ of vuln.occurrences) {
-		const target = truncateText(occ.target, 40);
-		const pkgName = occ.pkgName || "N/A";
-		const installedVersion = occ.installedVersion || "N/A";
-		const fixedVersion = occ.fixedVersion || "Not Available";
-		const type = occ.type || "N/A";
-		const classValue = occ.class || "N/A";
-		markdown += `| ${target} | ${pkgName} | ${installedVersion} | ${fixedVersion} | ${type} | ${classValue} |\n`;
-	}
+function generateMarkdownReport(findings, maxSize = MAX_BODY_SIZE) {
+	const counts = countBySeverity(findings);
+	let markdown = "# 🔒 Trivy Security Report\n\n## 📊 Summary\n\n";
+	markdown += table(["Severity", "Count"], [...SEVERITIES.filter((s) => s !== "UNKNOWN" || counts[s] > 0).map((s) => [`${EMOJI[s]} ${s}`, String(counts[s])]), ["**📈 Total**", `**${findings.length}**`]]);
 	markdown += "\n";
-	markdown += "---\n\n";
-	if (vuln.publishedDate) markdown += `**Published:** ${vuln.publishedDate}\n\n`;
-	if (vuln.lastModifiedDate) markdown += `**Last Modified:** ${vuln.lastModifiedDate}\n\n`;
-	markdown += `*Report generated on: ${timestamp}*\n\n`;
-	markdown += "*Powered by [Trivy](https://trivy.dev/)*\n";
-	if (markdown.length > MAX_ISSUE_BODY_SIZE) markdown = markdown.substring(0, 59867) + "\n\n---\n\n⚠️ **Note:** This report was truncated due to size limitations. Please check the full Trivy report file for complete details.\n";
-	return markdown;
-}
-/**
-* Create issue title for a CVE
-*/
-function createCveIssueTitle(vuln) {
-	const prefix = `[Security] ${vuln.vulnerabilityId}:`;
-	const titleText = vuln.title || vuln.description || "Security vulnerability";
-	const remainingSpace = MAX_ISSUE_TITLE_LENGTH - prefix.length - 1;
-	if (titleText.length <= remainingSpace) return `${prefix} ${titleText}`;
-	return `${prefix} ${titleText.substring(0, remainingSpace - 3)}...`;
-}
-/**
-* Create or update a single CVE issue
-*/
-async function createOrUpdateCveIssue(octokit, owner, repo, vuln, labels) {
-	const issueTitle = createCveIssueTitle(vuln);
-	const markdownBody = generateCveMarkdownReport(vuln);
-	const existingIssueNumber = await findExistingCveIssue(octokit, owner, repo, vuln.vulnerabilityId);
-	if (existingIssueNumber) {
-		await octokit.rest.issues.update({
-			owner,
-			repo,
-			issue_number: existingIssueNumber,
-			title: issueTitle,
-			body: markdownBody,
-			labels: labels.length > 0 ? labels : void 0
-		});
-		const timestamp = (/* @__PURE__ */ new Date()).toISOString();
-		await octokit.rest.issues.createComment({
-			owner,
-			repo,
-			issue_number: existingIssueNumber,
-			body: `🔄 Report updated on ${timestamp}`
-		});
-		return {
-			issueNumber: existingIssueNumber,
-			issueUrl: `https://github.com/${owner}/${repo}/issues/${existingIssueNumber}`,
-			vulnerabilitiesFound: true
-		};
-	}
-	const { data: newIssue } = await octokit.rest.issues.create({
-		owner,
-		repo,
-		title: issueTitle,
-		body: markdownBody,
-		labels: labels.length > 0 ? labels : void 0
-	});
-	return {
-		issueNumber: newIssue.number,
-		issueUrl: newIssue.html_url,
-		vulnerabilitiesFound: true
-	};
-}
-/**
-* Close a CVE issue that no longer has vulnerabilities
-*/
-async function closeCveIssue(octokit, owner, repo, issueNumber, vulnId) {
-	const timestamp = (/* @__PURE__ */ new Date()).toISOString();
-	await octokit.rest.issues.createComment({
-		owner,
-		repo,
-		issue_number: issueNumber,
-		body: `✅ This vulnerability (${vulnId}) is no longer detected in the latest scan.\n\n*Auto-closed on ${timestamp}*`
-	});
-	await octokit.rest.issues.update({
-		owner,
-		repo,
-		issue_number: issueNumber,
-		state: "closed"
-	});
-}
-/**
-* Generate markdown report from Trivy results
-*/
-function generateMarkdownReport(trivyReport) {
-	const counts = countBySeverity(trivyReport);
-	const total = getTotalCount(counts);
-	const timestamp = (/* @__PURE__ */ new Date()).toISOString();
-	let markdown = "# 🔒 Trivy Security Report\n\n";
-	markdown += "## 📊 Summary\n\n";
-	markdown += "| Severity | Count |\n";
-	markdown += "|----------|-------|\n";
-	markdown += `| 🔴 CRITICAL | ${counts.CRITICAL} |\n`;
-	markdown += `| 🟠 HIGH | ${counts.HIGH} |\n`;
-	markdown += `| 🟡 MEDIUM | ${counts.MEDIUM} |\n`;
-	markdown += `| 🟢 LOW | ${counts.LOW} |\n`;
-	if (counts.UNKNOWN > 0) markdown += `| ⚪ UNKNOWN | ${counts.UNKNOWN} |\n`;
-	markdown += `| **📈 Total** | **${total}** |\n\n`;
-	for (const result of trivyReport.Results) {
-		if (!result.Vulnerabilities || result.Vulnerabilities.length === 0) continue;
-		markdown += "---\n\n";
-		markdown += `## 📦 Target: ${result.Target}\n\n`;
-		markdown += `**Type:** ${result.Type || "N/A"} | **Class:** ${result.Class || "N/A"}\n\n`;
-		const grouped = groupBySeverity(result.Vulnerabilities);
-		for (const [severity, vulns] of grouped.entries()) {
-			if (vulns.length === 0) continue;
-			const emoji = {
-				CRITICAL: "🔴",
-				HIGH: "🟠",
-				MEDIUM: "🟡",
-				LOW: "🟢",
-				UNKNOWN: "⚪"
-			}[severity] || "⚪";
-			markdown += `### ${emoji} ${severity} (${vulns.length})\n`;
-			markdown += generateVulnerabilityTable(vulns);
+	for (const [target, inTarget] of Map.groupBy(findings, (f) => f.target)) {
+		const { type, class: targetClass } = inTarget[0];
+		markdown += `---\n\n## 📦 Target: ${cell(target)}\n\n`;
+		markdown += `**Type:** ${cell(type)} | **Class:** ${cell(targetClass)}\n\n`;
+		for (const [kind, ofKind] of Map.groupBy(inTarget, (f) => f.kind)) for (const severity of SEVERITIES) {
+			const rows = ofKind.filter((f) => f.severity === severity);
+			if (rows.length === 0) continue;
+			markdown += `### ${EMOJI[severity]} ${severity} ${HEADINGS[kind]} (${rows.length})\n\n`;
+			markdown += table(SECTIONS[kind].headers, rows.map(SECTIONS[kind].row));
 			markdown += "\n";
 		}
 	}
-	markdown += "---\n\n";
-	markdown += `*Report generated on: ${timestamp}*\n\n`;
-	markdown += "*Powered by [Trivy](https://trivy.dev/)*\n";
-	if (markdown.length > MAX_ISSUE_BODY_SIZE) markdown = markdown.substring(0, 59867) + "\n\n---\n\n⚠️ **Note:** This report was truncated due to size limitations. Please check the full Trivy report file for complete details.\n";
-	return markdown;
+	return limitSize(markdown + footer(), maxSize);
 }
 /**
-* Search for an existing issue with the given title
+* Report for a single vulnerability, check or rule and everywhere it occurs
 */
-async function findExistingIssue(octokit, owner, repo, issueTitle) {
-	const existingIssue = (await listOpenIssues(octokit, owner, repo)).find((issue) => issue.title === issueTitle && isReport(issue));
-	return existingIssue ? existingIssue.number : null;
+function generateFindingReport(occurrences, maxSize = MAX_BODY_SIZE) {
+	const [finding] = occurrences;
+	const { severity, id, title, description, resolution } = finding;
+	let markdown = `# ${EMOJI[severity]} ${severity} Severity\n\n`;
+	markdown += `## ${finding.kind === "vulnerability" ? "Vulnerability" : "Finding"}: ${id}\n\n`;
+	markdown += `### 📋 Description\n\n${escape(description || "No description available")}\n\n`;
+	if (title && title !== description) markdown += `**Title:** ${escape(title)}\n\n`;
+	if (resolution) markdown += `**Resolution:** ${escape(resolution)}\n\n`;
+	if (finding.cweIds?.length) markdown += `**CWE IDs:** ${escape(finding.cweIds.join(", "))}\n\n`;
+	if (finding.references.length > 0) {
+		markdown += "### 🔗 References\n\n";
+		markdown += finding.references.slice(0, 10).map((ref) => `- ${isUrl(ref) ? ref : escape(ref)}\n`).join("");
+		if (finding.references.length > 10) markdown += `\n*... and ${finding.references.length - 10} more references*\n`;
+		markdown += "\n";
+	}
+	markdown += "### 📦 Affected Packages\n\n";
+	markdown += table([
+		"Target",
+		"Package",
+		"Installed Version",
+		"Fixed Version",
+		"Line"
+	], occurrences.map((o) => [
+		cell(truncate(o.target, 40)),
+		cell(o.pkgName),
+		cell(o.installedVersion),
+		cell(o.fixedVersion, "Not Available"),
+		cell(o.line)
+	]));
+	markdown += "\n";
+	if (finding.publishedDate) markdown += `**Published:** ${finding.publishedDate}\n\n`;
+	if (finding.lastModifiedDate) markdown += `**Last Modified:** ${finding.lastModifiedDate}\n\n`;
+	return limitSize(markdown + footer(), maxSize);
+}
+// src/issue.ts
+const MAX_TITLE_LENGTH = 256;
+const MAX_KEYS_LENGTH = 3e4;
+const MAX_LISTED_CHANGES = 100;
+const SINGLE_PREFIX = "<!-- trivy-reporter:single:";
+const CVE_PREFIX = "<!-- trivy-reporter:cve:";
+const KEYS_PATTERN = /<!-- trivy-reporter-keys:(\S*) -->/;
+const marker = (prefix, ...ids) => `${prefix}${ids.map(encodeURIComponent).join(":")} -->`;
+async function tokenLogin(octokit) {
+	try {
+		return (await octokit.rest.users.getAuthenticated()).data.login;
+	} catch {
+		return;
+	}
 }
 /**
-* Function that creates or updates GitHub issues based on a Trivy report.
-* @param octokit The Octokit GitHub instance.
-* @param owner Repository owner
-* @param repo Repository name
-* @param trivyReport The parsed Trivy report
-* @param issueTitle The title for the issue (only used in single mode)
-* @param labels Optional labels to apply
-* @param issueMode Mode for issue creation: 'single' or 'per-cve'
-* @returns Issue result or array of issue results
+* Anyone can open an issue carrying a marker on a public repository, so only
+* bots, people attached to the repository and the token's user are trusted.
 */
-async function createOrUpdateIssue(octokit, owner, repo, trivyReport, issueTitle, labels, issueMode = "single") {
-	if (issueMode === "per-cve") return await handlePerCveMode(octokit, owner, repo, trivyReport, labels || []);
-	return await handleSingleMode(octokit, owner, repo, trivyReport, issueTitle, labels);
+function isTrusted(item, login) {
+	return item.user?.type === "Bot" || login !== void 0 && item.user?.login === login || [
+		"OWNER",
+		"MEMBER",
+		"COLLABORATOR"
+	].includes(item.author_association ?? "");
 }
-/**
-* Handle per-CVE issue mode
-*/
-async function handlePerCveMode(octokit, owner, repo, trivyReport, labels) {
-	const results = [];
-	const aggregated = aggregateVulnerabilities(trivyReport);
-	const currentVulnIds = new Set(aggregated.keys());
-	for (const vuln of aggregated.values()) {
-		const result = await createOrUpdateCveIssue(octokit, owner, repo, vuln, labels);
-		results.push(result);
-	}
-	for (const issue of await listOpenIssues(octokit, owner, repo)) {
-		const vulnId = /^\[Security\] (\S+):/.exec(issue.title)?.[1];
-		if (vulnId && isReport(issue) && !currentVulnIds.has(vulnId)) {
-			await closeCveIssue(octokit, owner, repo, issue.number, vulnId);
-			results.push({
-				issueNumber: issue.number,
-				issueUrl: issue.html_url,
-				vulnerabilitiesFound: false
-			});
-		}
-	}
-	return results;
+function isLegacyReport(body) {
+	return /^# (🔒 Trivy Security Report|\S+ [A-Z]+ Severity)\n/u.test(body) || !body.startsWith("<!-- trivy-reporter") && body.includes("[Trivy](https://trivy.dev/)");
 }
-/**
-* Handle single issue mode (original behavior)
-*/
-async function handleSingleMode(octokit, owner, repo, trivyReport, issueTitle, labels) {
-	const totalVulns = getTotalCount(countBySeverity(trivyReport));
-	const existingIssueNumber = await findExistingIssue(octokit, owner, repo, issueTitle);
-	if (totalVulns === 0) {
-		if (existingIssueNumber) {
-			await octokit.rest.issues.update({
-				owner,
-				repo,
-				issue_number: existingIssueNumber,
-				state: "closed"
-			});
-			return {
-				issueNumber: existingIssueNumber,
-				issueUrl: `https://github.com/${owner}/${repo}/issues/${existingIssueNumber}`,
-				vulnerabilitiesFound: false
-			};
-		}
-		return {
-			issueNumber: void 0,
-			issueUrl: void 0,
-			vulnerabilitiesFound: false
-		};
-	}
-	const markdownBody = generateMarkdownReport(trivyReport);
-	if (existingIssueNumber) {
-		await octokit.rest.issues.update({
-			owner,
-			repo,
-			issue_number: existingIssueNumber,
-			body: markdownBody,
-			labels: labels && labels.length > 0 ? labels : void 0
-		});
-		const timestamp = (/* @__PURE__ */ new Date()).toISOString();
-		await octokit.rest.issues.createComment({
-			owner,
-			repo,
-			issue_number: existingIssueNumber,
-			body: `🔄 Report updated on ${timestamp}`
-		});
-		return {
-			issueNumber: existingIssueNumber,
-			issueUrl: `https://github.com/${owner}/${repo}/issues/${existingIssueNumber}`,
-			vulnerabilitiesFound: true
-		};
-	}
-	const { data: newIssue } = await octokit.rest.issues.create({
+function cveId(issue, title) {
+	const body = issue.body ?? "";
+	const scope = `${CVE_PREFIX}${encodeURIComponent(title)}:`;
+	if (body.startsWith(scope)) return decodeURIComponent(body.slice(scope.length, body.indexOf(" -->")));
+	if (!isLegacyReport(body)) return void 0;
+	return /^\[Security\] (\S+):/.exec(issue.title)?.[1];
+}
+async function listIssues(octokit, { owner, repo }) {
+	const issues = await octokit.paginate(octokit.rest.issues.listForRepo, {
 		owner,
 		repo,
-		title: issueTitle,
-		body: markdownBody,
-		labels: labels && labels.length > 0 ? labels : void 0
+		state: "all",
+		per_page: 100
 	});
-	return {
-		issueNumber: newIssue.number,
-		issueUrl: newIssue.html_url,
-		vulnerabilitiesFound: true
+	const login = await tokenLogin(octokit);
+	return issues.filter((i) => !i.pull_request && isTrusted(i, login));
+}
+function preferOpen(issues) {
+	return issues.find((i) => i.state === "open") ?? issues[0];
+}
+function keysLine(keys) {
+	const encoded = gzipSync(JSON.stringify(keys)).toString("base64url");
+	return encoded.length <= MAX_KEYS_LENGTH ? `<!-- trivy-reporter-keys:${encoded} -->\n` : "";
+}
+function previousKeys(body) {
+	const encoded = KEYS_PATTERN.exec(body)?.[1];
+	if (!encoded) return void 0;
+	return new Set(JSON.parse(gunzipSync(Buffer.from(encoded, "base64url")).toString()));
+}
+function describeChanges(previous, keys) {
+	if (!previous) return void 0;
+	const added = keys.filter((k) => !previous.has(k));
+	const current = new Set(keys);
+	const resolved = [...previous].filter((k) => !current.has(k));
+	if (added.length === 0 && resolved.length === 0) return void 0;
+	const list = (heading, items) => {
+		if (items.length === 0) return "";
+		const listed = items.slice(0, MAX_LISTED_CHANGES).map((i) => `\`${i.replace(/`/g, "")}\``).join(", ");
+		const rest = items.length - MAX_LISTED_CHANGES;
+		return `\n\n**${heading} (${items.length}):** ${listed}${rest > 0 ? ` and ${rest} more` : ""}`;
 	};
+	return `🔄 Findings changed${list("New", added)}${list("Resolved", resolved)}`;
+}
+const isDismissed = (issue) => issue.state !== "open" && ["not_planned", "duplicate"].includes(issue.state_reason ?? "");
+const ref = (issue) => ({
+	number: issue.number,
+	url: issue.html_url
+});
+/**
+* Create the issue for a set of findings, or update and reopen it
+*/
+async function upsertIssue(octokit, repo, existing, content, { labels, assignees }) {
+	const header = `${content.id}\n${keysLine(content.keys)}`;
+	const fields = {
+		...repo,
+		title: content.title,
+		body: header + content.render(MAX_BODY_SIZE - header.length),
+		labels: labels.length > 0 ? labels : void 0,
+		assignees: assignees.length > 0 ? assignees : void 0
+	};
+	if (!existing) {
+		const { data } = await octokit.rest.issues.create(fields);
+		return {
+			number: data.number,
+			url: data.html_url
+		};
+	}
+	await octokit.rest.issues.update({
+		...fields,
+		issue_number: existing.number,
+		state: "open"
+	});
+	const changes = describeChanges(previousKeys(existing.body ?? ""), content.keys);
+	const comment = existing.state !== "open" ? ["♻️ Reopened: findings were detected again.", changes].filter(Boolean).join("\n\n") : changes;
+	if (comment) await octokit.rest.issues.createComment({
+		...repo,
+		issue_number: existing.number,
+		body: comment
+	});
+	return ref(existing);
+}
+async function closeIssue(octokit, repo, issue, reason) {
+	await octokit.rest.issues.createComment({
+		...repo,
+		issue_number: issue.number,
+		body: `✅ ${reason}`
+	});
+	await octokit.rest.issues.update({
+		...repo,
+		issue_number: issue.number,
+		state: "closed",
+		state_reason: "completed"
+	});
+	return ref(issue);
+}
+async function syncSingle(octokit, repo, findings, options) {
+	const id = marker(SINGLE_PREFIX, options.title);
+	const existing = preferOpen((await listIssues(octokit, repo)).filter((i) => {
+		const body = i.body ?? "";
+		return body.startsWith(id) || i.title === options.title && isLegacyReport(body);
+	}));
+	const result = {
+		active: [],
+		closed: [],
+		dismissed: []
+	};
+	if (findings.length === 0) {
+		if (existing?.state === "open") result.closed.push(await closeIssue(octokit, repo, existing, "No findings in the latest scan."));
+		return result;
+	}
+	const keys = [...new Set(findings.map((f) => f.id))];
+	if (existing && isDismissed(existing)) {
+		const listed = previousKeys(existing.body ?? "");
+		if (listed && keys.every((k) => listed.has(k))) {
+			result.dismissed.push(ref(existing));
+			return result;
+		}
+	}
+	result.active.push(await upsertIssue(octokit, repo, existing, {
+		title: options.title,
+		id,
+		keys,
+		render: (maxSize) => generateMarkdownReport(findings, maxSize)
+	}, options));
+	return result;
+}
+function findingTitle({ id, title, description }) {
+	const full = `[Security] ${id}: ${title || description || "Security finding"}`;
+	return full.length <= MAX_TITLE_LENGTH ? full : `${full.slice(0, 253)}...`;
+}
+async function syncPerCve(octokit, repo, findings, options) {
+	const existing = Map.groupBy(await listIssues(octokit, repo), (issue) => cveId(issue, options.title));
+	const current = Map.groupBy(findings, (f) => f.id);
+	const result = {
+		active: [],
+		closed: [],
+		dismissed: []
+	};
+	for (const [vulnId, occurrences] of current) {
+		const issue = preferOpen(existing.get(vulnId) ?? []);
+		if (issue && isDismissed(issue)) {
+			result.dismissed.push(ref(issue));
+			continue;
+		}
+		result.active.push(await upsertIssue(octokit, repo, issue, {
+			title: findingTitle(occurrences[0]),
+			id: marker(CVE_PREFIX, options.title, vulnId),
+			keys: [...new Set(occurrences.map((o) => o.pkgName ? `${o.pkgName}@${o.installedVersion}` : o.target))],
+			render: (maxSize) => generateFindingReport(occurrences, maxSize)
+		}, options));
+	}
+	for (const [vulnId, issues] of existing) {
+		if (vulnId === void 0 || current.has(vulnId)) continue;
+		for (const issue of issues.filter((i) => i.state === "open")) result.closed.push(await closeIssue(octokit, repo, issue, `${vulnId} is no longer reported by the latest scan.`));
+	}
+	return result;
+}
+/**
+* Bring the repository issues in line with the findings
+*/
+async function syncIssues(octokit, repo, findings, options) {
+	return (options.mode === "per-cve" ? syncPerCve : syncSingle)(octokit, repo, findings, options);
+}
+/**
+* Keep one report comment per title on a pull request
+*/
+async function syncPullRequestComment(octokit, repo, pullNumber, findings, title) {
+	const id = marker("<!-- trivy-reporter:pr:", title);
+	const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+		...repo,
+		issue_number: pullNumber,
+		per_page: 100
+	});
+	const login = await tokenLogin(octokit);
+	const existing = comments.find((c) => c.body?.startsWith(id) && isTrusted(c, login));
+	if (!existing && findings.length === 0) return void 0;
+	const body = `${id}\n${generateMarkdownReport(findings)}`;
+	const { data } = existing ? await octokit.rest.issues.updateComment({
+		...repo,
+		comment_id: existing.id,
+		body
+	}) : await octokit.rest.issues.createComment({
+		...repo,
+		issue_number: pullNumber,
+		body
+	});
+	return data.html_url;
 }
 // src/main.ts
+function listInput(name) {
+	return getInput(name).split(",").map((item) => item.trim()).filter(Boolean);
+}
+function severityInput(name) {
+	const value = getInput(name);
+	if (!value) return void 0;
+	const severity = SEVERITIES.find((s) => s === value.toUpperCase());
+	if (!severity) throw new Error(`Invalid ${name} '${value}'. Expected one of: ${SEVERITIES.join(", ")}`);
+	return severity;
+}
+function issueModeInput() {
+	const value = getInput("issue-mode");
+	if (value === "per-cve") return value;
+	if (value && value !== "single") warning(`Invalid issue-mode '${value}'. Using default 'single' mode.`);
+	return "single";
+}
 /**
 * The main function for the action.
 * @returns {Promise<void>} Resolves when the action is complete.
@@ -20607,32 +20686,46 @@ async function handleSingleMode(octokit, owner, repo, trivyReport, issueTitle, l
 async function run() {
 	try {
 		const reportPath = getInput("report-path", { required: true });
-		const issueTitle = getInput("issue-title", { required: true });
-		const githubToken = getInput("github-token", { required: true });
-		const labelsInput = getInput("labels", { required: false });
-		const issueModeInput = getInput("issue-mode", { required: false });
-		const labels = labelsInput ? labelsInput.split(",").map((l) => l.trim()).filter((l) => l.length > 0) : [];
-		const issueMode = issueModeInput === "per-cve" ? "per-cve" : "single";
-		if (issueModeInput && issueModeInput !== "single" && issueModeInput !== "per-cve") warning(`Invalid issue-mode '${issueModeInput}'. Using default 'single' mode.`);
-		const octokit = getOctokit(githubToken);
-		const { owner, repo } = context.repo;
+		const title = getInput("issue-title", { required: true });
+		const token = getInput("github-token", { required: true });
+		const failOn = severityInput("fail-on");
+		const filter = {
+			severityThreshold: severityInput("severity-threshold") ?? "UNKNOWN",
+			ignoreUnfixed: getBooleanInput("ignore-unfixed")
+		};
 		info(`📄 Parsing Trivy report from: ${reportPath}`);
-		const result = await createOrUpdateIssue(octokit, owner, repo, await parseTrivyReport(reportPath), issueTitle, labels, issueMode);
-		if (Array.isArray(result)) {
-			const createdOrUpdated = result.filter((r) => r.vulnerabilitiesFound);
-			const closed = result.filter((r) => !r.vulnerabilitiesFound);
-			if (createdOrUpdated.length > 0) {
-				info(`✅ Created or updated ${createdOrUpdated.length} issue(s) for vulnerabilities`);
-				for (const r of createdOrUpdated) info(`   - Issue #${r.issueNumber}: ${r.issueUrl}`);
-				setOutput("issue-url", createdOrUpdated[0].issueUrl);
+		const findings = getFindings(await parseTrivyReport(reportPath), filter);
+		const counts = countBySeverity(findings);
+		setOutput("total-count", findings.length);
+		for (const severity of SEVERITIES) setOutput(`${severity.toLowerCase()}-count`, counts[severity]);
+		if (process.env.GITHUB_STEP_SUMMARY) await summary.addRaw(generateMarkdownReport(findings)).write();
+		const octokit = getOctokit(token);
+		const pullNumber = context.payload.pull_request?.number;
+		if (getBooleanInput("pr-comment") && pullNumber) try {
+			const url = await syncPullRequestComment(octokit, context.repo, pullNumber, findings, title);
+			if (url) info(`💬 ${url}`);
+		} catch (error) {
+			if (error.status !== 403) throw error;
+			warning("Could not comment on the pull request: the token cannot write to it. Tokens for pull requests from forks are read-only.");
+		}
+		else {
+			const { active, closed, dismissed } = await syncIssues(octokit, context.repo, findings, {
+				mode: issueModeInput(),
+				title,
+				labels: listInput("labels"),
+				assignees: listInput("assignees")
+			});
+			if (active.length > 0) {
+				setOutput("issue-url", active[0].url);
+				info(`✅ Created or updated ${active.length} issue(s)`);
+				for (const issue of active) info(`   - Issue #${issue.number}: ${issue.url}`);
 			}
-			if (closed.length > 0) info(`🔒 Closed ${closed.length} resolved vulnerability issue(s)`);
-			if (createdOrUpdated.length === 0 && closed.length === 0) info("✅ No vulnerabilities found");
-		} else if (result.vulnerabilitiesFound) {
-			setOutput("issue-url", result.issueUrl);
-			info(`✅ Issue #${result.issueNumber} updated successfully`);
-			info(`🔗 ${result.issueUrl}`);
-		} else info("✅ No vulnerabilities found");
+			for (const issue of dismissed) info(`🙈 Issue #${issue.number} was dismissed: ${issue.url}`);
+			if (closed.length > 0) info(`🔒 Closed ${closed.length} resolved issue(s)`);
+		}
+		if (findings.length === 0) info("✅ No findings");
+		const failing = failOn ? findings.filter((f) => meetsThreshold(f.severity, failOn)).length : 0;
+		if (failing > 0) setFailed(`❌ ${failing} finding(s) at or above ${failOn}`);
 	} catch (error) {
 		if (error instanceof Error) setFailed(`❌ Action failed: ${error.message}`);
 		else setFailed("❌ An unknown error occurred");
