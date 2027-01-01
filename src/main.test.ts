@@ -1,376 +1,131 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { run } from './main.js'
+import * as fs from 'fs/promises'
+import * as os from 'os'
+import * as path from 'path'
 import * as core from '@actions/core'
 import * as github from '@actions/github'
-import * as trivyModule from './trivy.js'
-import * as issueModule from './issue.js'
-
-/* eslint-disable @typescript-eslint/no-explicit-any */
+import { run } from './main.js'
+import { fakeGitHub, reportOf, vulnerability } from './testing/fakes.js'
 
 vi.mock('@actions/core')
-vi.mock('@actions/github')
-vi.mock('./trivy.js')
-vi.mock('./issue.js')
+vi.mock('@actions/github', () => ({ getOctokit: vi.fn(), context: {} }))
+
+const reportPath = path.join(os.tmpdir(), `trivy-${process.pid}.json`)
+
+async function runWith(
+  inputs: Record<string, string> = {},
+  payload: object = {},
+) {
+  const values: Record<string, string> = {
+    'report-path': reportPath,
+    'issue-title': 'Security Report',
+    'github-token': 'token',
+    ...inputs,
+  }
+  vi.mocked(core.getInput).mockImplementation((name) => values[name] ?? '')
+  vi.mocked(core.getBooleanInput).mockImplementation(
+    (name) => values[name] === 'true',
+  )
+  Object.assign(github.context, { repo: { owner: 'o', repo: 'r' }, payload })
+  await run()
+}
 
 describe('run', () => {
-  const mockGetInput = vi.mocked(core.getInput)
-  const mockSetOutput = vi.mocked(core.setOutput)
-  const mockSetFailed = vi.mocked(core.setFailed)
-  const mockInfo = vi.mocked(core.info)
-  const mockParseTrivyReport = vi.mocked(trivyModule.parseTrivyReport)
-  const mockCreateOrUpdateIssue = vi.mocked(issueModule.createOrUpdateIssue)
-  const mockGetOctokit = vi.mocked(github.getOctokit)
+  let api: ReturnType<typeof fakeGitHub>
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.clearAllMocks()
-
-    // Setup default context
-    vi.mocked(github).context = {
-      repo: {
-        owner: 'test-owner',
-        repo: 'test-repo',
-      },
-    } as any
+    vi.stubEnv('GITHUB_STEP_SUMMARY', '')
+    api = fakeGitHub()
+    vi.mocked(github.getOctokit).mockReturnValue(api.octokit)
+    await fs.writeFile(
+      reportPath,
+      JSON.stringify(
+        reportOf(
+          vulnerability({ VulnerabilityID: 'CVE-1', Severity: 'CRITICAL' }),
+          vulnerability({
+            VulnerabilityID: 'CVE-2',
+            Severity: 'LOW',
+            FixedVersion: '',
+          }),
+        ),
+      ),
+    )
   })
 
-  it('should successfully run the action', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: 'security,trivy',
-        'issue-mode': '',
-      }
-      return inputs[name] || ''
-    })
+  it('creates the issue and sets outputs', async () => {
+    await runWith({ labels: ' security , trivy , ' })
 
-    const mockReport = {
-      Results: [
-        {
-          Target: 'test-image',
-          Class: 'os-pkgs',
-          Type: 'alpine',
-          Vulnerabilities: [],
-        },
-      ],
-    }
-
-    mockParseTrivyReport.mockResolvedValue(mockReport)
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue({
-      issueNumber: 42,
-      issueUrl: 'https://github.com/test-owner/test-repo/issues/42',
-      vulnerabilitiesFound: true,
-    })
-
-    await run()
-
-    expect(mockGetInput).toHaveBeenCalledWith('report-path', { required: true })
-    expect(mockGetInput).toHaveBeenCalledWith('issue-title', { required: true })
-    expect(mockGetInput).toHaveBeenCalledWith('github-token', {
-      required: true,
-    })
-    expect(mockGetInput).toHaveBeenCalledWith('labels', { required: false })
-    expect(mockGetInput).toHaveBeenCalledWith('issue-mode', { required: false })
-
-    expect(mockParseTrivyReport).toHaveBeenCalledWith('trivy-report.json')
-    expect(mockCreateOrUpdateIssue).toHaveBeenCalledWith(
-      expect.anything(),
-      'test-owner',
-      'test-repo',
-      mockReport,
-      'Security Report',
-      ['security', 'trivy'],
-      'single',
-    )
-
-    expect(mockSetOutput).toHaveBeenCalledWith(
+    expect(api.issues[0].labels).toEqual(['security', 'trivy'])
+    expect(core.setOutput).toHaveBeenCalledWith(
       'issue-url',
-      'https://github.com/test-owner/test-repo/issues/42',
+      api.issues[0].html_url,
     )
-    expect(mockInfo).toHaveBeenCalledWith(
-      expect.stringContaining('Issue #42 updated successfully'),
+    expect(core.setOutput).toHaveBeenCalledWith('total-count', 2)
+    expect(core.setOutput).toHaveBeenCalledWith('critical-count', 1)
+    expect(core.setFailed).not.toHaveBeenCalled()
+  })
+
+  it.each<Record<string, string>>([
+    { 'severity-threshold': 'high' },
+    { 'ignore-unfixed': 'true' },
+  ])('filters findings with %o', async (inputs) => {
+    await runWith(inputs)
+
+    expect(api.issues[0].body).toContain('CVE-1')
+    expect(api.issues[0].body).not.toContain('CVE-2')
+  })
+
+  it('fails after reporting when fail-on is reached', async () => {
+    await runWith({ 'fail-on': 'CRITICAL' })
+
+    expect(api.issues).toHaveLength(1)
+    expect(core.setFailed).toHaveBeenCalledWith(
+      '❌ 1 finding(s) at or above CRITICAL',
     )
   })
 
-  it('should handle labels correctly when provided', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: 'security, trivy, vulnerability',
-        'issue-mode': '',
-      }
-      return inputs[name] || ''
-    })
+  it('rejects a mistyped severity', async () => {
+    await runWith({ 'fail-on': 'CRITCAL' })
 
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue({
-      issueNumber: 42,
-      issueUrl: 'https://github.com/test-owner/test-repo/issues/42',
-      vulnerabilitiesFound: true,
-    })
-
-    await run()
-
-    expect(mockCreateOrUpdateIssue).toHaveBeenCalledWith(
-      expect.anything(),
-      'test-owner',
-      'test-repo',
-      expect.anything(),
-      'Security Report',
-      ['security', 'trivy', 'vulnerability'],
-      'single',
+    expect(api.issues).toHaveLength(0)
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining("Invalid fail-on 'CRITCAL'"),
     )
   })
 
-  it('should handle empty labels input', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: '',
-        'issue-mode': '',
-      }
-      return inputs[name] || ''
-    })
+  it('warns on an invalid issue-mode and uses single', async () => {
+    await runWith({ 'issue-mode': 'nope' })
 
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue({
-      issueNumber: 42,
-      issueUrl: 'https://github.com/test-owner/test-repo/issues/42',
-      vulnerabilitiesFound: true,
-    })
-
-    await run()
-
-    expect(mockCreateOrUpdateIssue).toHaveBeenCalledWith(
-      expect.anything(),
-      'test-owner',
-      'test-repo',
-      expect.anything(),
-      'Security Report',
-      [],
-      'single',
+    expect(core.warning).toHaveBeenCalledWith(
+      expect.stringContaining("Invalid issue-mode 'nope'"),
     )
+    expect(api.issues).toHaveLength(1)
   })
 
-  it('should handle labels with extra whitespace', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: '  security  ,  trivy  ,  ',
-        'issue-mode': '',
-      }
-      return inputs[name] || ''
-    })
+  it('comments on the pull request instead of touching issues', async () => {
+    await runWith({ 'pr-comment': 'true' }, { pull_request: { number: 7 } })
 
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue({
-      issueNumber: 42,
-      issueUrl: 'https://github.com/test-owner/test-repo/issues/42',
-      vulnerabilitiesFound: true,
-    })
-
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue({
-      issueNumber: 42,
-      issueUrl: 'https://github.com/test-owner/test-repo/issues/42',
-      vulnerabilitiesFound: true,
-    })
-
-    await run()
-
-    expect(mockCreateOrUpdateIssue).toHaveBeenCalledWith(
-      expect.anything(),
-      'test-owner',
-      'test-repo',
-      expect.anything(),
-      'Security Report',
-      ['security', 'trivy'],
-      'single',
-    )
+    expect(api.issues).toHaveLength(0)
+    expect(api.comments[0].issue_number).toBe(7)
   })
 
-  it('should handle file parsing errors', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'nonexistent.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: '',
-      }
-      return inputs[name] || ''
-    })
-
-    mockParseTrivyReport.mockRejectedValue(new Error('File not found'))
-
-    await run()
-
-    expect(mockSetFailed).toHaveBeenCalledWith(
-      '❌ Action failed: File not found',
+  it('warns instead of failing when a fork token cannot comment', async () => {
+    api.octokit.rest.issues.createComment.mockRejectedValue(
+      Object.assign(new Error('Resource not accessible'), { status: 403 }),
     )
+
+    await runWith({ 'pr-comment': 'true' }, { pull_request: { number: 7 } })
+
+    expect(core.warning).toHaveBeenCalled()
+    expect(core.setFailed).not.toHaveBeenCalled()
   })
 
-  it('should handle GitHub API errors', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: '',
-      }
-      return inputs[name] || ''
-    })
+  it('reports an unreadable report as a failure', async () => {
+    await runWith({ 'report-path': '/nonexistent' })
 
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockRejectedValue(
-      new Error('API rate limit exceeded'),
-    )
-
-    await run()
-
-    expect(mockSetFailed).toHaveBeenCalledWith(
-      '❌ Action failed: API rate limit exceeded',
-    )
-  })
-
-  it('should handle unknown errors', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: '',
-      }
-      return inputs[name] || ''
-    })
-
-    mockParseTrivyReport.mockRejectedValue('Some non-Error object')
-
-    await run()
-
-    expect(mockSetFailed).toHaveBeenCalledWith('❌ An unknown error occurred')
-  })
-
-  it('should succeed when no vulnerabilities are found', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: '',
-      }
-      return inputs[name] || ''
-    })
-
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue({
-      issueNumber: undefined,
-      issueUrl: undefined,
-      vulnerabilitiesFound: false,
-    })
-
-    await run()
-
-    expect(mockSetFailed).not.toHaveBeenCalled()
-    expect(mockSetOutput).not.toHaveBeenCalled()
-  })
-
-  it('should handle per-cve mode correctly', async () => {
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: 'security',
-        'issue-mode': 'per-cve',
-      }
-      return inputs[name] || ''
-    })
-
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue([
-      {
-        issueNumber: 1,
-        issueUrl: 'https://github.com/test-owner/test-repo/issues/1',
-        vulnerabilitiesFound: true,
-      },
-      {
-        issueNumber: 2,
-        issueUrl: 'https://github.com/test-owner/test-repo/issues/2',
-        vulnerabilitiesFound: true,
-      },
-    ])
-
-    await run()
-
-    expect(mockCreateOrUpdateIssue).toHaveBeenCalledWith(
-      expect.anything(),
-      'test-owner',
-      'test-repo',
-      expect.anything(),
-      'Security Report',
-      ['security'],
-      'per-cve',
-    )
-
-    expect(mockInfo).toHaveBeenCalledWith(
-      expect.stringContaining('Created or updated 2 issue(s)'),
-    )
-    expect(mockSetOutput).toHaveBeenCalledWith(
-      'issue-url',
-      'https://github.com/test-owner/test-repo/issues/1',
-    )
-  })
-
-  it('should warn on invalid issue-mode', async () => {
-    const mockWarning = vi.mocked(core.warning)
-
-    mockGetInput.mockImplementation((name: string) => {
-      const inputs: Record<string, string> = {
-        'report-path': 'trivy-report.json',
-        'issue-title': 'Security Report',
-        'github-token': 'fake-token',
-        labels: '',
-        'issue-mode': 'invalid-mode',
-      }
-      return inputs[name] || ''
-    })
-
-    mockParseTrivyReport.mockResolvedValue({ Results: [] })
-    mockGetOctokit.mockReturnValue({} as any)
-    mockCreateOrUpdateIssue.mockResolvedValue({
-      issueNumber: 42,
-      issueUrl: 'https://github.com/test-owner/test-repo/issues/42',
-      vulnerabilitiesFound: false,
-    })
-
-    await run()
-
-    expect(mockWarning).toHaveBeenCalledWith(
-      expect.stringContaining("Invalid issue-mode 'invalid-mode'"),
-    )
-    expect(mockCreateOrUpdateIssue).toHaveBeenCalledWith(
-      expect.anything(),
-      'test-owner',
-      'test-repo',
-      expect.anything(),
-      'Security Report',
-      [],
-      'single',
+    expect(core.setFailed).toHaveBeenCalledWith(
+      '❌ Action failed: Trivy report file not found: /nonexistent',
     )
   })
 })

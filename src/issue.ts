@@ -1,722 +1,430 @@
-import { type TrivyReport, type TrivyVulnerability } from './trivy.js'
-import { GitHub } from '@actions/github/lib/utils.js'
+import type { getOctokit } from '@actions/github'
+import { gunzipSync, gzipSync } from 'zlib'
+import {
+  MAX_BODY_SIZE,
+  generateFindingReport,
+  generateMarkdownReport,
+} from './report.js'
+import type { Finding } from './trivy.js'
 
-// GitHub issue body size limit (leaving some buffer)
-const MAX_ISSUE_BODY_SIZE = 60000
-
-// GitHub issue title limit
-const MAX_ISSUE_TITLE_LENGTH = 256
+type Octokit = ReturnType<typeof getOctokit>
 
 export type IssueMode = 'single' | 'per-cve'
 
-export interface VulnerabilityOccurrence {
-  target: string
-  pkgName: string
-  installedVersion: string
-  fixedVersion: string
-  type: string
-  class: string
+export interface Repo {
+  owner: string
+  repo: string
 }
 
-export interface AggregatedVulnerability {
-  vulnerabilityId: string
-  severity: string
+export interface SyncOptions {
+  mode: IssueMode
   title: string
-  description: string
-  references: string[]
-  primaryUrl?: string
-  cweIds?: string[]
-  publishedDate?: string
-  lastModifiedDate?: string
-  occurrences: VulnerabilityOccurrence[]
+  labels: string[]
+  assignees: string[]
 }
 
-interface SeverityCounts {
-  CRITICAL: number
-  HIGH: number
-  MEDIUM: number
-  LOW: number
-  UNKNOWN: number
+export interface IssueRef {
+  number: number
+  url: string
 }
 
-/**
- * Count vulnerabilities by severity
- */
-function countBySeverity(report: TrivyReport): SeverityCounts {
-  const counts: SeverityCounts = {
-    CRITICAL: 0,
-    HIGH: 0,
-    MEDIUM: 0,
-    LOW: 0,
-    UNKNOWN: 0,
-  }
-
-  for (const result of report.Results) {
-    if (!result.Vulnerabilities) continue
-
-    for (const vuln of result.Vulnerabilities) {
-      const severity = vuln.Severity?.toUpperCase() || 'UNKNOWN'
-      if (severity in counts) {
-        counts[severity as keyof SeverityCounts]++
-      } else {
-        counts.UNKNOWN++
-      }
-    }
-  }
-
-  return counts
+export interface SyncResult {
+  active: IssueRef[]
+  closed: IssueRef[]
+  /** Left closed because someone dismissed them */
+  dismissed: IssueRef[]
 }
 
-/**
- * Get total vulnerability count
- */
-function getTotalCount(counts: SeverityCounts): number {
-  return (
-    counts.CRITICAL + counts.HIGH + counts.MEDIUM + counts.LOW + counts.UNKNOWN
-  )
+interface ExistingIssue {
+  number: number
+  html_url: string
+  title: string
+  body?: string | null
+  state: string
+  state_reason?: string | null
+  pull_request?: unknown
+  user?: Author | null
+  author_association?: string
 }
 
-/**
- * Group vulnerabilities by severity
- */
-function groupBySeverity(
-  vulnerabilities: TrivyVulnerability[],
-): Map<string, TrivyVulnerability[]> {
-  const groups = new Map<string, TrivyVulnerability[]>()
-  const severityOrder = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN']
-
-  // Initialize groups in order
-  for (const severity of severityOrder) {
-    groups.set(severity, [])
-  }
-
-  // Group vulnerabilities
-  for (const vuln of vulnerabilities) {
-    const severity = vuln.Severity?.toUpperCase() || 'UNKNOWN'
-    const group = groups.get(severity)
-    if (group) {
-      group.push(vuln)
-    } else {
-      // If severity not in our list, add to UNKNOWN
-      groups.get('UNKNOWN')!.push(vuln)
-    }
-  }
-
-  return groups
+interface Author {
+  type?: string
+  login?: string
 }
 
-/**
- * Truncate text to specified length with ellipsis
- */
-function truncateText(text: string, maxLength: number): string {
-  if (!text || text.length <= maxLength) return text || 'N/A'
-  return text.substring(0, maxLength) + '...'
-}
+// GitHub issue title limit
+const MAX_TITLE_LENGTH = 256
+// Beyond this the key list is dropped, and with it the change comment
+const MAX_KEYS_LENGTH = 30000
+const MAX_LISTED_CHANGES = 100
 
-/**
- * Generate markdown table for vulnerabilities of a specific severity
- */
-function generateVulnerabilityTable(
-  vulnerabilities: TrivyVulnerability[],
-): string {
-  if (vulnerabilities.length === 0) return ''
+const SINGLE_PREFIX = '<!-- trivy-reporter:single:'
+const CVE_PREFIX = '<!-- trivy-reporter:cve:'
+const KEYS_PATTERN = /<!-- trivy-reporter-keys:(\S*) -->/
 
-  let table =
-    '\n| Package | Vulnerability ID | Installed Version | Fixed Version | Description |\n'
-  table +=
-    '|---------|------------------|-------------------|---------------|-------------|\n'
+const marker = (prefix: string, ...ids: string[]) =>
+  `${prefix}${ids.map(encodeURIComponent).join(':')} -->`
 
-  for (const vuln of vulnerabilities) {
-    const vulnId = vuln.PrimaryURL
-      ? `[${vuln.VulnerabilityID}](${vuln.PrimaryURL})`
-      : vuln.VulnerabilityID
-    const pkgName = vuln.PkgName || 'N/A'
-    const installedVersion = vuln.InstalledVersion || 'N/A'
-    const fixedVersion = vuln.FixedVersion || 'Not Available'
-    const description = truncateText(
-      vuln.Description || vuln.Title || 'No description available',
-      100,
-    )
-
-    table += `| ${pkgName} | ${vulnId} | ${installedVersion} | ${fixedVersion} | ${description} |\n`
-  }
-
-  return table
-}
-
-/**
- * Aggregate vulnerabilities by VulnerabilityID across all results
- */
-export function aggregateVulnerabilities(
-  trivyReport: TrivyReport,
-): Map<string, AggregatedVulnerability> {
-  const aggregated = new Map<string, AggregatedVulnerability>()
-
-  for (const result of trivyReport.Results) {
-    if (!result.Vulnerabilities) continue
-
-    for (const vuln of result.Vulnerabilities) {
-      const vulnId = vuln.VulnerabilityID
-
-      if (!aggregated.has(vulnId)) {
-        // First occurrence of this vulnerability
-        aggregated.set(vulnId, {
-          vulnerabilityId: vulnId,
-          severity: vuln.Severity || 'UNKNOWN',
-          title: vuln.Title || '',
-          description: vuln.Description || '',
-          references: vuln.References || [],
-          primaryUrl: vuln.PrimaryURL,
-          cweIds: vuln.CweIDs,
-          publishedDate: vuln.PublishedDate,
-          lastModifiedDate: vuln.LastModifiedDate,
-          occurrences: [],
-        })
-      }
-
-      // Add this occurrence
-      const agg = aggregated.get(vulnId)!
-      agg.occurrences.push({
-        target: result.Target,
-        pkgName: vuln.PkgName,
-        installedVersion: vuln.InstalledVersion,
-        fixedVersion: vuln.FixedVersion,
-        type: result.Type,
-        class: result.Class,
-      })
-    }
-  }
-
-  return aggregated
-}
-
-/**
- * Search for an existing CVE issue by vulnerability ID
- */
-async function findExistingCveIssue(
-  octokit: InstanceType<typeof GitHub>,
-  owner: string,
-  repo: string,
-  vulnId: string,
-): Promise<number | null> {
+// A personal access token can name its user; the workflow token cannot
+async function tokenLogin(octokit: Octokit): Promise<string | undefined> {
   try {
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner,
-      repo,
-      state: 'open',
-      creator: 'github-actions[bot]',
-      per_page: 100,
-    })
-
-    const titlePrefix = `[Security] ${vulnId}:`
-    const existingIssue = issues.find((issue) =>
-      issue.title.startsWith(titlePrefix),
-    )
-    return existingIssue ? existingIssue.number : null
-  } catch (error) {
-    console.warn('Failed to search for existing CVE issues:', error)
-    return null
+    return (await octokit.rest.users.getAuthenticated()).data.login
+  } catch {
+    return undefined
   }
 }
 
 /**
- * Generate markdown report for a single CVE
+ * Anyone can open an issue carrying a marker on a public repository, so only
+ * bots, people attached to the repository and the token's user are trusted.
  */
-export function generateCveMarkdownReport(
-  vuln: AggregatedVulnerability,
-): string {
-  const timestamp = new Date().toISOString()
-
-  // Get severity emoji
-  const severityEmoji =
-    {
-      CRITICAL: '🔴',
-      HIGH: '🟠',
-      MEDIUM: '🟡',
-      LOW: '🟢',
-      UNKNOWN: '⚪',
-    }[vuln.severity.toUpperCase()] || '⚪'
-
-  let markdown = `# ${severityEmoji} ${vuln.severity.toUpperCase()} Severity\n\n`
-  markdown += `## Vulnerability: ${vuln.vulnerabilityId}\n\n`
-
-  // Description
-  markdown += '### 📋 Description\n\n'
-  markdown += `${vuln.description || 'No description available'}\n\n`
-
-  // Title if different from description
-  if (vuln.title && vuln.title !== vuln.description) {
-    markdown += `**Title:** ${vuln.title}\n\n`
-  }
-
-  // CWE IDs
-  if (vuln.cweIds && vuln.cweIds.length > 0) {
-    markdown += `**CWE IDs:** ${vuln.cweIds.join(', ')}\n\n`
-  }
-
-  // References
-  if (vuln.references && vuln.references.length > 0) {
-    markdown += '### 🔗 References\n\n'
-    for (const ref of vuln.references.slice(0, 10)) {
-      // Limit to 10 references
-      markdown += `- ${ref}\n`
-    }
-    if (vuln.references.length > 10) {
-      markdown += `\n*... and ${vuln.references.length - 10} more references*\n`
-    }
-    markdown += '\n'
-  }
-
-  // Affected packages table
-  markdown += '### 📦 Affected Packages\n\n'
-  markdown +=
-    '| Target | Package | Installed Version | Fixed Version | Type | Class |\n'
-  markdown +=
-    '|--------|---------|-------------------|---------------|------|-------|\n'
-
-  for (const occ of vuln.occurrences) {
-    const target = truncateText(occ.target, 40)
-    const pkgName = occ.pkgName || 'N/A'
-    const installedVersion = occ.installedVersion || 'N/A'
-    const fixedVersion = occ.fixedVersion || 'Not Available'
-    const type = occ.type || 'N/A'
-    const classValue = occ.class || 'N/A'
-
-    markdown += `| ${target} | ${pkgName} | ${installedVersion} | ${fixedVersion} | ${type} | ${classValue} |\n`
-  }
-
-  markdown += '\n'
-
-  // Metadata
-  markdown += '---\n\n'
-  if (vuln.publishedDate) {
-    markdown += `**Published:** ${vuln.publishedDate}\n\n`
-  }
-  if (vuln.lastModifiedDate) {
-    markdown += `**Last Modified:** ${vuln.lastModifiedDate}\n\n`
-  }
-  markdown += `*Report generated on: ${timestamp}*\n\n`
-  markdown += '*Powered by [Trivy](https://trivy.dev/)*\n'
-
-  // Truncate if too large
-  if (markdown.length > MAX_ISSUE_BODY_SIZE) {
-    const truncateMessage =
-      '\n\n---\n\n⚠️ **Note:** This report was truncated due to size limitations. Please check the full Trivy report file for complete details.\n'
-    markdown =
-      markdown.substring(0, MAX_ISSUE_BODY_SIZE - truncateMessage.length) +
-      truncateMessage
-  }
-
-  return markdown
-}
-
-/**
- * Create issue title for a CVE
- */
-function createCveIssueTitle(vuln: AggregatedVulnerability): string {
-  const prefix = `[Security] ${vuln.vulnerabilityId}:`
-  const titleText = vuln.title || vuln.description || 'Security vulnerability'
-
-  // Calculate remaining space for title
-  const remainingSpace = MAX_ISSUE_TITLE_LENGTH - prefix.length - 1 // -1 for space
-
-  if (titleText.length <= remainingSpace) {
-    return `${prefix} ${titleText}`
-  }
-
-  // Truncate title to fit
-  return `${prefix} ${titleText.substring(0, remainingSpace - 3)}...`
-}
-
-/**
- * Create or update a single CVE issue
- */
-async function createOrUpdateCveIssue(
-  octokit: InstanceType<typeof GitHub>,
-  owner: string,
-  repo: string,
-  vuln: AggregatedVulnerability,
-  labels: string[],
-): Promise<IssueResult> {
-  const issueTitle = createCveIssueTitle(vuln)
-  const markdownBody = generateCveMarkdownReport(vuln)
-
-  // Search for existing issue
-  const existingIssueNumber = await findExistingCveIssue(
-    octokit,
-    owner,
-    repo,
-    vuln.vulnerabilityId,
+function isTrusted(
+  item: { user?: Author | null; author_association?: string },
+  login: string | undefined,
+): boolean {
+  return (
+    item.user?.type === 'Bot' ||
+    (login !== undefined && item.user?.login === login) ||
+    ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(item.author_association ?? '')
   )
-
-  // Update existing issue
-  if (existingIssueNumber) {
-    await octokit.rest.issues.update({
-      owner,
-      repo,
-      issue_number: existingIssueNumber,
-      title: issueTitle,
-      body: markdownBody,
-      labels: labels.length > 0 ? labels : undefined,
-    })
-
-    const timestamp = new Date().toISOString()
-    await octokit.rest.issues.createComment({
-      owner,
-      repo,
-      issue_number: existingIssueNumber,
-      body: `🔄 Report updated on ${timestamp}`,
-    })
-
-    const issueUrl = `https://github.com/${owner}/${repo}/issues/${existingIssueNumber}`
-    return {
-      issueNumber: existingIssueNumber,
-      issueUrl,
-      vulnerabilitiesFound: true,
-    }
-  }
-
-  // Create new issue
-  const { data: newIssue } = await octokit.rest.issues.create({
-    owner,
-    repo,
-    title: issueTitle,
-    body: markdownBody,
-    labels: labels.length > 0 ? labels : undefined,
-  })
-
-  return {
-    issueNumber: newIssue.number,
-    issueUrl: newIssue.html_url,
-    vulnerabilitiesFound: true,
-  }
 }
 
+// Issues created without a marker are recognised by the report layout. The
+// heading matters for truncated reports, which have no footer.
+function isLegacyReport(body: string): boolean {
+  return (
+    /^# (🔒 Trivy Security Report|\S+ [A-Z]+ Severity)\n/u.test(body) ||
+    (!body.startsWith('<!-- trivy-reporter') &&
+      body.includes('[Trivy](https://trivy.dev/)'))
+  )
+}
+
+// The title scopes the ID, so that separate scans do not touch each other
+function cveId(issue: ExistingIssue, title: string): string | undefined {
+  const body = issue.body ?? ''
+  const scope = `${CVE_PREFIX}${encodeURIComponent(title)}:`
+  if (body.startsWith(scope)) {
+    return decodeURIComponent(body.slice(scope.length, body.indexOf(' -->')))
+  }
+  if (!isLegacyReport(body)) return undefined
+  return /^\[Security\] (\S+):/.exec(issue.title)?.[1]
+}
+
+async function listIssues(
+  octokit: Octokit,
+  { owner, repo }: Repo,
+): Promise<ExistingIssue[]> {
+  const issues: ExistingIssue[] = await octokit.paginate(
+    octokit.rest.issues.listForRepo,
+    { owner, repo, state: 'all', per_page: 100 },
+  )
+  const login = await tokenLogin(octokit)
+  return issues.filter((i) => !i.pull_request && isTrusted(i, login))
+}
+
+// An open issue wins over closed ones
+function preferOpen(issues: ExistingIssue[]): ExistingIssue | undefined {
+  return issues.find((i) => i.state === 'open') ?? issues[0]
+}
+
+// Compressed so that large reports still fit their key list in the body
+function keysLine(keys: string[]): string {
+  const encoded = gzipSync(JSON.stringify(keys)).toString('base64url')
+  return encoded.length <= MAX_KEYS_LENGTH
+    ? `<!-- trivy-reporter-keys:${encoded} -->\n`
+    : ''
+}
+
+function previousKeys(body: string): Set<string> | undefined {
+  const encoded = KEYS_PATTERN.exec(body)?.[1]
+  if (!encoded) return undefined
+  return new Set(
+    JSON.parse(gunzipSync(Buffer.from(encoded, 'base64url')).toString()),
+  )
+}
+
+function describeChanges(
+  previous: Set<string> | undefined,
+  keys: string[],
+): string | undefined {
+  if (!previous) return undefined
+
+  const added = keys.filter((k) => !previous.has(k))
+  const current = new Set(keys)
+  const resolved = [...previous].filter((k) => !current.has(k))
+  if (added.length === 0 && resolved.length === 0) return undefined
+
+  const list = (heading: string, items: string[]) => {
+    if (items.length === 0) return ''
+    const listed = items
+      .slice(0, MAX_LISTED_CHANGES)
+      .map((i) => `\`${i.replace(/`/g, '')}\``)
+      .join(', ')
+    const rest = items.length - MAX_LISTED_CHANGES
+    return `\n\n**${heading} (${items.length}):** ${listed}${rest > 0 ? ` and ${rest} more` : ''}`
+  }
+
+  return `🔄 Findings changed${list('New', added)}${list('Resolved', resolved)}`
+}
+
+const isDismissed = (issue: ExistingIssue) =>
+  issue.state !== 'open' &&
+  ['not_planned', 'duplicate'].includes(issue.state_reason ?? '')
+
+const ref = (issue: ExistingIssue): IssueRef => ({
+  number: issue.number,
+  url: issue.html_url,
+})
+
 /**
- * Close a CVE issue that no longer has vulnerabilities
+ * Create the issue for a set of findings, or update and reopen it
  */
-async function closeCveIssue(
-  octokit: InstanceType<typeof GitHub>,
-  owner: string,
-  repo: string,
-  issueNumber: number,
-  vulnId: string,
-): Promise<void> {
-  const timestamp = new Date().toISOString()
-  await octokit.rest.issues.createComment({
-    owner,
-    repo,
-    issue_number: issueNumber,
-    body: `✅ This vulnerability (${vulnId}) is no longer detected in the latest scan.\n\n*Auto-closed on ${timestamp}*`,
-  })
+async function upsertIssue(
+  octokit: Octokit,
+  repo: Repo,
+  existing: ExistingIssue | undefined,
+  content: {
+    title: string
+    id: string
+    keys: string[]
+    render: (maxSize: number) => string
+  },
+  { labels, assignees }: SyncOptions,
+): Promise<IssueRef> {
+  const header = `${content.id}\n${keysLine(content.keys)}`
+  const fields = {
+    ...repo,
+    title: content.title,
+    body: header + content.render(MAX_BODY_SIZE - header.length),
+    labels: labels.length > 0 ? labels : undefined,
+    assignees: assignees.length > 0 ? assignees : undefined,
+  }
+
+  if (!existing) {
+    const { data } = await octokit.rest.issues.create(fields)
+    return { number: data.number, url: data.html_url }
+  }
 
   await octokit.rest.issues.update({
-    owner,
-    repo,
-    issue_number: issueNumber,
-    state: 'closed',
+    ...fields,
+    issue_number: existing.number,
+    state: 'open',
   })
+
+  const changes = describeChanges(
+    previousKeys(existing.body ?? ''),
+    content.keys,
+  )
+  const comment =
+    existing.state !== 'open'
+      ? ['♻️ Reopened: findings were detected again.', changes]
+          .filter(Boolean)
+          .join('\n\n')
+      : changes
+  if (comment) {
+    await octokit.rest.issues.createComment({
+      ...repo,
+      issue_number: existing.number,
+      body: comment,
+    })
+  }
+
+  return ref(existing)
 }
 
-/**
- * Generate markdown report from Trivy results
- */
-export function generateMarkdownReport(trivyReport: TrivyReport): string {
-  const counts = countBySeverity(trivyReport)
-  const total = getTotalCount(counts)
-  const timestamp = new Date().toISOString()
+async function closeIssue(
+  octokit: Octokit,
+  repo: Repo,
+  issue: ExistingIssue,
+  reason: string,
+): Promise<IssueRef> {
+  await octokit.rest.issues.createComment({
+    ...repo,
+    issue_number: issue.number,
+    body: `✅ ${reason}`,
+  })
+  await octokit.rest.issues.update({
+    ...repo,
+    issue_number: issue.number,
+    state: 'closed',
+    state_reason: 'completed',
+  })
+  return ref(issue)
+}
 
-  let markdown = '# 🔒 Trivy Security Report\n\n'
+async function syncSingle(
+  octokit: Octokit,
+  repo: Repo,
+  findings: Finding[],
+  options: SyncOptions,
+): Promise<SyncResult> {
+  const id = marker(SINGLE_PREFIX, options.title)
+  const existing = preferOpen(
+    (await listIssues(octokit, repo)).filter((i) => {
+      const body = i.body ?? ''
+      return (
+        body.startsWith(id) ||
+        (i.title === options.title && isLegacyReport(body))
+      )
+    }),
+  )
 
-  // Summary section
-  markdown += '## 📊 Summary\n\n'
-  markdown += '| Severity | Count |\n'
-  markdown += '|----------|-------|\n'
-  markdown += `| 🔴 CRITICAL | ${counts.CRITICAL} |\n`
-  markdown += `| 🟠 HIGH | ${counts.HIGH} |\n`
-  markdown += `| 🟡 MEDIUM | ${counts.MEDIUM} |\n`
-  markdown += `| 🟢 LOW | ${counts.LOW} |\n`
-  if (counts.UNKNOWN > 0) {
-    markdown += `| ⚪ UNKNOWN | ${counts.UNKNOWN} |\n`
+  const result: SyncResult = { active: [], closed: [], dismissed: [] }
+
+  if (findings.length === 0) {
+    if (existing?.state === 'open') {
+      result.closed.push(
+        await closeIssue(
+          octokit,
+          repo,
+          existing,
+          'No findings in the latest scan.',
+        ),
+      )
+    }
+    return result
   }
-  markdown += `| **📈 Total** | **${total}** |\n\n`
 
-  // Process each target
-  for (const result of trivyReport.Results) {
-    if (!result.Vulnerabilities || result.Vulnerabilities.length === 0) {
+  const keys = [...new Set(findings.map((f) => f.id))]
+
+  // Dismissing the report covers only what it listed at the time
+  if (existing && isDismissed(existing)) {
+    const listed = previousKeys(existing.body ?? '')
+    if (listed && keys.every((k) => listed.has(k))) {
+      result.dismissed.push(ref(existing))
+      return result
+    }
+  }
+
+  result.active.push(
+    await upsertIssue(
+      octokit,
+      repo,
+      existing,
+      {
+        title: options.title,
+        id,
+        keys,
+        render: (maxSize) => generateMarkdownReport(findings, maxSize),
+      },
+      options,
+    ),
+  )
+  return result
+}
+
+function findingTitle({ id, title, description }: Finding): string {
+  const full = `[Security] ${id}: ${title || description || 'Security finding'}`
+  return full.length <= MAX_TITLE_LENGTH
+    ? full
+    : `${full.slice(0, MAX_TITLE_LENGTH - 3)}...`
+}
+
+async function syncPerCve(
+  octokit: Octokit,
+  repo: Repo,
+  findings: Finding[],
+  options: SyncOptions,
+): Promise<SyncResult> {
+  const existing = Map.groupBy(await listIssues(octokit, repo), (issue) =>
+    cveId(issue, options.title),
+  )
+  const current = Map.groupBy(findings, (f) => f.id)
+  const result: SyncResult = { active: [], closed: [], dismissed: [] }
+
+  for (const [vulnId, occurrences] of current) {
+    const issue = preferOpen(existing.get(vulnId) ?? [])
+    // One issue per ID, so dismissing it covers the ID wherever it shows up
+    if (issue && isDismissed(issue)) {
+      result.dismissed.push(ref(issue))
       continue
     }
 
-    markdown += '---\n\n'
-    markdown += `## 📦 Target: ${result.Target}\n\n`
-    markdown += `**Type:** ${result.Type || 'N/A'} | **Class:** ${result.Class || 'N/A'}\n\n`
-
-    // Group vulnerabilities by severity
-    const grouped = groupBySeverity(result.Vulnerabilities)
-
-    // Generate sections for each severity level
-    for (const [severity, vulns] of grouped.entries()) {
-      if (vulns.length === 0) continue
-
-      const emoji =
-        {
-          CRITICAL: '🔴',
-          HIGH: '🟠',
-          MEDIUM: '🟡',
-          LOW: '🟢',
-          UNKNOWN: '⚪',
-        }[severity] || '⚪'
-
-      markdown += `### ${emoji} ${severity} (${vulns.length})\n`
-      markdown += generateVulnerabilityTable(vulns)
-      markdown += '\n'
-    }
-  }
-
-  markdown += '---\n\n'
-  markdown += `*Report generated on: ${timestamp}*\n\n`
-  markdown += '*Powered by [Trivy](https://trivy.dev/)*\n'
-
-  // Truncate if too large
-  if (markdown.length > MAX_ISSUE_BODY_SIZE) {
-    const truncateMessage =
-      '\n\n---\n\n⚠️ **Note:** This report was truncated due to size limitations. Please check the full Trivy report file for complete details.\n'
-    markdown =
-      markdown.substring(0, MAX_ISSUE_BODY_SIZE - truncateMessage.length) +
-      truncateMessage
-  }
-
-  return markdown
-}
-
-export type IssueResult = {
-  issueNumber: number | undefined
-  issueUrl: string | undefined
-  vulnerabilitiesFound: boolean
-}
-
-/**
- * Search for an existing issue with the given title
- */
-async function findExistingIssue(
-  octokit: InstanceType<typeof GitHub>,
-  owner: string,
-  repo: string,
-  issueTitle: string,
-): Promise<number | null> {
-  try {
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner,
-      repo,
-      state: 'open',
-      creator: 'github-actions[bot]',
-      per_page: 100,
-    })
-
-    const existingIssue = issues.find((issue) => issue.title === issueTitle)
-    return existingIssue ? existingIssue.number : null
-  } catch (error) {
-    // If we can't search, we'll just create a new issue
-    console.warn('Failed to search for existing issues:', error)
-    return null
-  }
-}
-
-/**
- * Function that creates or updates GitHub issues based on a Trivy report.
- * @param octokit The Octokit GitHub instance.
- * @param owner Repository owner
- * @param repo Repository name
- * @param trivyReport The parsed Trivy report
- * @param issueTitle The title for the issue (only used in single mode)
- * @param labels Optional labels to apply
- * @param issueMode Mode for issue creation: 'single' or 'per-cve'
- * @returns Issue result or array of issue results
- */
-export async function createOrUpdateIssue(
-  octokit: InstanceType<typeof GitHub>,
-  owner: string,
-  repo: string,
-  trivyReport: TrivyReport,
-  issueTitle: string,
-  labels?: string[],
-  issueMode: IssueMode = 'single',
-): Promise<IssueResult | IssueResult[]> {
-  // Handle per-cve mode
-  if (issueMode === 'per-cve') {
-    return await handlePerCveMode(
-      octokit,
-      owner,
-      repo,
-      trivyReport,
-      labels || [],
-    )
-  }
-
-  // Handle single mode (original behavior)
-  return await handleSingleMode(
-    octokit,
-    owner,
-    repo,
-    trivyReport,
-    issueTitle,
-    labels,
-  )
-}
-
-/**
- * Handle per-CVE issue mode
- */
-async function handlePerCveMode(
-  octokit: InstanceType<typeof GitHub>,
-  owner: string,
-  repo: string,
-  trivyReport: TrivyReport,
-  labels: string[],
-): Promise<IssueResult[]> {
-  const results: IssueResult[] = []
-
-  // Aggregate vulnerabilities by ID
-  const aggregated = aggregateVulnerabilities(trivyReport)
-
-  // Track current vulnerability IDs
-  const currentVulnIds = new Set(aggregated.keys())
-
-  // Create or update issues for each vulnerability
-  for (const vuln of aggregated.values()) {
-    const result = await createOrUpdateCveIssue(
-      octokit,
-      owner,
-      repo,
-      vuln,
-      labels,
-    )
-    results.push(result)
-  }
-
-  // Find and close issues for resolved vulnerabilities
-  try {
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner,
-      repo,
-      state: 'open',
-      creator: 'github-actions[bot]',
-      per_page: 100,
-    })
-
-    for (const issue of issues) {
-      // Check if this is a CVE issue
-      const match = issue.title.match(/^\[Security\] ([A-Z]+-\d+-\d+):/)
-      if (match) {
-        const vulnId = match[1]
-        // If this vulnerability is not in the current scan, close it
-        if (!currentVulnIds.has(vulnId)) {
-          await closeCveIssue(octokit, owner, repo, issue.number, vulnId)
-          results.push({
-            issueNumber: issue.number,
-            issueUrl: issue.html_url,
-            vulnerabilitiesFound: false,
-          })
-        }
-      }
-    }
-  } catch (error) {
-    console.warn('Failed to check for resolved vulnerabilities:', error)
-  }
-
-  return results
-}
-
-/**
- * Handle single issue mode (original behavior)
- */
-async function handleSingleMode(
-  octokit: InstanceType<typeof GitHub>,
-  owner: string,
-  repo: string,
-  trivyReport: TrivyReport,
-  issueTitle: string,
-  labels?: string[],
-): Promise<IssueResult> {
-  // Count total vulnerabilities
-  const counts = countBySeverity(trivyReport)
-  const totalVulns = getTotalCount(counts)
-
-  // Search for existing issue
-  const existingIssueNumber = await findExistingIssue(
-    octokit,
-    owner,
-    repo,
-    issueTitle,
-  )
-
-  // If no vulnerabilities found, close existing issue if it exists
-  if (totalVulns === 0) {
-    if (existingIssueNumber) {
-      await octokit.rest.issues.update({
-        owner,
+    result.active.push(
+      await upsertIssue(
+        octokit,
         repo,
-        issue_number: existingIssueNumber,
-        state: 'closed',
-      })
+        issue,
+        {
+          title: findingTitle(occurrences[0]),
+          id: marker(CVE_PREFIX, options.title, vulnId),
+          keys: [
+            ...new Set(
+              occurrences.map((o) =>
+                o.pkgName ? `${o.pkgName}@${o.installedVersion}` : o.target,
+              ),
+            ),
+          ],
+          render: (maxSize) => generateFindingReport(occurrences, maxSize),
+        },
+        options,
+      ),
+    )
+  }
 
-      const issueUrl = `https://github.com/${owner}/${repo}/issues/${existingIssueNumber}`
-      return {
-        issueNumber: existingIssueNumber,
-        issueUrl,
-        vulnerabilitiesFound: false,
-      }
-    }
-
-    // No existing issue and no vulnerabilities - nothing to do
-    return {
-      issueNumber: undefined,
-      issueUrl: undefined,
-      vulnerabilitiesFound: false,
+  for (const [vulnId, issues] of existing) {
+    if (vulnId === undefined || current.has(vulnId)) continue
+    for (const issue of issues.filter((i) => i.state === 'open')) {
+      result.closed.push(
+        await closeIssue(
+          octokit,
+          repo,
+          issue,
+          `${vulnId} is no longer reported by the latest scan.`,
+        ),
+      )
     }
   }
 
-  // Generate markdown report
-  const markdownBody = generateMarkdownReport(trivyReport)
+  return result
+}
 
-  // Update existing issue
-  if (existingIssueNumber) {
-    await octokit.rest.issues.update({
-      owner,
-      repo,
-      issue_number: existingIssueNumber,
-      body: markdownBody,
-      labels: labels && labels.length > 0 ? labels : undefined,
-    })
+/**
+ * Bring the repository issues in line with the findings
+ */
+export async function syncIssues(
+  octokit: Octokit,
+  repo: Repo,
+  findings: Finding[],
+  options: SyncOptions,
+): Promise<SyncResult> {
+  const sync = options.mode === 'per-cve' ? syncPerCve : syncSingle
+  return sync(octokit, repo, findings, options)
+}
 
-    const timestamp = new Date().toISOString()
-    await octokit.rest.issues.createComment({
-      owner,
-      repo,
-      issue_number: existingIssueNumber,
-      body: `🔄 Report updated on ${timestamp}`,
-    })
-
-    const issueUrl = `https://github.com/${owner}/${repo}/issues/${existingIssueNumber}`
-    return {
-      issueNumber: existingIssueNumber,
-      issueUrl,
-      vulnerabilitiesFound: true,
-    }
-  }
-
-  // Create new issue
-  const { data: newIssue } = await octokit.rest.issues.create({
-    owner,
-    repo,
-    title: issueTitle,
-    body: markdownBody,
-    labels: labels && labels.length > 0 ? labels : undefined,
+/**
+ * Keep one report comment per title on a pull request
+ */
+export async function syncPullRequestComment(
+  octokit: Octokit,
+  repo: Repo,
+  pullNumber: number,
+  findings: Finding[],
+  title: string,
+): Promise<string | undefined> {
+  const id = marker('<!-- trivy-reporter:pr:', title)
+  const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+    ...repo,
+    issue_number: pullNumber,
+    per_page: 100,
   })
+  const login = await tokenLogin(octokit)
+  const existing = comments.find(
+    (c) => c.body?.startsWith(id) && isTrusted(c, login),
+  )
+  if (!existing && findings.length === 0) return undefined
 
-  return {
-    issueNumber: newIssue.number,
-    issueUrl: newIssue.html_url,
-    vulnerabilitiesFound: true,
-  }
+  const body = `${id}\n${generateMarkdownReport(findings)}`
+  const { data } = existing
+    ? await octokit.rest.issues.updateComment({
+        ...repo,
+        comment_id: existing.id,
+        body,
+      })
+    : await octokit.rest.issues.createComment({
+        ...repo,
+        issue_number: pullNumber,
+        body,
+      })
+  return data.html_url
 }
