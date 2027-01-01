@@ -20180,7 +20180,13 @@ async function parseTrivyReport(reportPath) {
 	try {
 		const fileContents = await fs.readFile(reportPath, "utf-8");
 		const report = JSON.parse(fileContents);
-		if (!report.Results) throw new Error("Invalid Trivy report: missing Results field");
+		if (!report.Results) {
+			if (!report.SchemaVersion) throw new Error("Invalid Trivy report: missing Results field");
+			return {
+				...report,
+				Results: []
+			};
+		}
 		if (!Array.isArray(report.Results)) throw new Error("Invalid Trivy report: Results must be an array");
 		return report;
 	} catch (error) {
@@ -20195,6 +20201,28 @@ async function parseTrivyReport(reportPath) {
 // src/issue.ts
 const MAX_ISSUE_BODY_SIZE = 6e4;
 const MAX_ISSUE_TITLE_LENGTH = 256;
+/**
+* Open issues from bots and people attached to the repository, whichever token
+* created them. Outsiders must not be able to pose as the report.
+*/
+async function listOpenIssues(octokit, owner, repo) {
+	return (await octokit.paginate(octokit.rest.issues.listForRepo, {
+		owner,
+		repo,
+		state: "open",
+		per_page: 100
+	})).filter((i) => !i.pull_request && (i.user?.type === "Bot" || [
+		"OWNER",
+		"MEMBER",
+		"COLLABORATOR"
+	].includes(i.author_association ?? "")));
+}
+function isReport(issue) {
+	return /\[Trivy\]\(https:\/\/trivy\.dev\/\)|^# 🔒 Trivy Security Report/u.test(issue.body ?? "");
+}
+function cell(value) {
+	return value.replace(/\s*[\r\n]+\s*/g, " ").replace(/\|/g, "\\|");
+}
 /**
 * Count vulnerabilities by severity
 */
@@ -20262,7 +20290,7 @@ function generateVulnerabilityTable(vulnerabilities) {
 		const installedVersion = vuln.InstalledVersion || "N/A";
 		const fixedVersion = vuln.FixedVersion || "Not Available";
 		const description = truncateText(vuln.Description || vuln.Title || "No description available", 100);
-		table += `| ${pkgName} | ${vulnId} | ${installedVersion} | ${fixedVersion} | ${description} |\n`;
+		table += `| ${pkgName} | ${vulnId} | ${installedVersion} | ${fixedVersion} | ${cell(description)} |\n`;
 	}
 	return table;
 }
@@ -20303,21 +20331,9 @@ function aggregateVulnerabilities(trivyReport) {
 * Search for an existing CVE issue by vulnerability ID
 */
 async function findExistingCveIssue(octokit, owner, repo, vulnId) {
-	try {
-		const { data: issues } = await octokit.rest.issues.listForRepo({
-			owner,
-			repo,
-			state: "open",
-			creator: "github-actions[bot]",
-			per_page: 100
-		});
-		const titlePrefix = `[Security] ${vulnId}:`;
-		const existingIssue = issues.find((issue) => issue.title.startsWith(titlePrefix));
-		return existingIssue ? existingIssue.number : null;
-	} catch (error) {
-		console.warn("Failed to search for existing CVE issues:", error);
-		return null;
-	}
+	const titlePrefix = `[Security] ${vulnId}:`;
+	const existingIssue = (await listOpenIssues(octokit, owner, repo)).find((issue) => issue.title.startsWith(titlePrefix) && isReport(issue));
+	return existingIssue ? existingIssue.number : null;
 }
 /**
 * Generate markdown report for a single CVE
@@ -20480,20 +20496,8 @@ function generateMarkdownReport(trivyReport) {
 * Search for an existing issue with the given title
 */
 async function findExistingIssue(octokit, owner, repo, issueTitle) {
-	try {
-		const { data: issues } = await octokit.rest.issues.listForRepo({
-			owner,
-			repo,
-			state: "open",
-			creator: "github-actions[bot]",
-			per_page: 100
-		});
-		const existingIssue = issues.find((issue) => issue.title === issueTitle);
-		return existingIssue ? existingIssue.number : null;
-	} catch (error) {
-		console.warn("Failed to search for existing issues:", error);
-		return null;
-	}
+	const existingIssue = (await listOpenIssues(octokit, owner, repo)).find((issue) => issue.title === issueTitle && isReport(issue));
+	return existingIssue ? existingIssue.number : null;
 }
 /**
 * Function that creates or updates GitHub issues based on a Trivy report.
@@ -20521,30 +20525,16 @@ async function handlePerCveMode(octokit, owner, repo, trivyReport, labels) {
 		const result = await createOrUpdateCveIssue(octokit, owner, repo, vuln, labels);
 		results.push(result);
 	}
-	try {
-		const { data: issues } = await octokit.rest.issues.listForRepo({
-			owner,
-			repo,
-			state: "open",
-			creator: "github-actions[bot]",
-			per_page: 100
-		});
-		for (const issue of issues) {
-			const match = issue.title.match(/^\[Security\] ([A-Z]+-\d+-\d+):/);
-			if (match) {
-				const vulnId = match[1];
-				if (!currentVulnIds.has(vulnId)) {
-					await closeCveIssue(octokit, owner, repo, issue.number, vulnId);
-					results.push({
-						issueNumber: issue.number,
-						issueUrl: issue.html_url,
-						vulnerabilitiesFound: false
-					});
-				}
-			}
+	for (const issue of await listOpenIssues(octokit, owner, repo)) {
+		const vulnId = /^\[Security\] (\S+):/.exec(issue.title)?.[1];
+		if (vulnId && isReport(issue) && !currentVulnIds.has(vulnId)) {
+			await closeCveIssue(octokit, owner, repo, issue.number, vulnId);
+			results.push({
+				issueNumber: issue.number,
+				issueUrl: issue.html_url,
+				vulnerabilitiesFound: false
+			});
 		}
-	} catch (error) {
-		console.warn("Failed to check for resolved vulnerabilities:", error);
 	}
 	return results;
 }

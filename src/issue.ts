@@ -33,6 +33,51 @@ export interface AggregatedVulnerability {
   occurrences: VulnerabilityOccurrence[]
 }
 
+interface ListedIssue {
+  number: number
+  title: string
+  html_url: string
+  body?: string | null
+  pull_request?: unknown
+  user?: { type?: string } | null
+  author_association?: string
+}
+
+/**
+ * Open issues from bots and people attached to the repository, whichever token
+ * created them. Outsiders must not be able to pose as the report.
+ */
+async function listOpenIssues(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+): Promise<ListedIssue[]> {
+  const issues: ListedIssue[] = await octokit.paginate(
+    octokit.rest.issues.listForRepo,
+    { owner, repo, state: 'open', per_page: 100 },
+  )
+  return issues.filter(
+    (i) =>
+      !i.pull_request &&
+      (i.user?.type === 'Bot' ||
+        ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(
+          i.author_association ?? '',
+        )),
+  )
+}
+
+// Titles alone could match an issue written by hand
+function isReport(issue: ListedIssue): boolean {
+  return /\[Trivy\]\(https:\/\/trivy\.dev\/\)|^# 🔒 Trivy Security Report/u.test(
+    issue.body ?? '',
+  )
+}
+
+// Report content must not break out of its table cell
+function cell(value: string): string {
+  return value.replace(/\s*[\r\n]+\s*/g, ' ').replace(/\|/g, '\\|')
+}
+
 interface SeverityCounts {
   CRITICAL: number
   HIGH: number
@@ -140,7 +185,7 @@ function generateVulnerabilityTable(
       100,
     )
 
-    table += `| ${pkgName} | ${vulnId} | ${installedVersion} | ${fixedVersion} | ${description} |\n`
+    table += `| ${pkgName} | ${vulnId} | ${installedVersion} | ${fixedVersion} | ${cell(description)} |\n`
   }
 
   return table
@@ -201,24 +246,12 @@ async function findExistingCveIssue(
   repo: string,
   vulnId: string,
 ): Promise<number | null> {
-  try {
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner,
-      repo,
-      state: 'open',
-      creator: 'github-actions[bot]',
-      per_page: 100,
-    })
-
-    const titlePrefix = `[Security] ${vulnId}:`
-    const existingIssue = issues.find((issue) =>
-      issue.title.startsWith(titlePrefix),
-    )
-    return existingIssue ? existingIssue.number : null
-  } catch (error) {
-    console.warn('Failed to search for existing CVE issues:', error)
-    return null
-  }
+  const titlePrefix = `[Security] ${vulnId}:`
+  const issues = await listOpenIssues(octokit, owner, repo)
+  const existingIssue = issues.find(
+    (issue) => issue.title.startsWith(titlePrefix) && isReport(issue),
+  )
+  return existingIssue ? existingIssue.number : null
 }
 
 /**
@@ -506,22 +539,11 @@ async function findExistingIssue(
   repo: string,
   issueTitle: string,
 ): Promise<number | null> {
-  try {
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner,
-      repo,
-      state: 'open',
-      creator: 'github-actions[bot]',
-      per_page: 100,
-    })
-
-    const existingIssue = issues.find((issue) => issue.title === issueTitle)
-    return existingIssue ? existingIssue.number : null
-  } catch (error) {
-    // If we can't search, we'll just create a new issue
-    console.warn('Failed to search for existing issues:', error)
-    return null
-  }
+  const issues = await listOpenIssues(octokit, owner, repo)
+  const existingIssue = issues.find(
+    (issue) => issue.title === issueTitle && isReport(issue),
+  )
+  return existingIssue ? existingIssue.number : null
 }
 
 /**
@@ -597,33 +619,16 @@ async function handlePerCveMode(
   }
 
   // Find and close issues for resolved vulnerabilities
-  try {
-    const { data: issues } = await octokit.rest.issues.listForRepo({
-      owner,
-      repo,
-      state: 'open',
-      creator: 'github-actions[bot]',
-      per_page: 100,
-    })
-
-    for (const issue of issues) {
-      // Check if this is a CVE issue
-      const match = issue.title.match(/^\[Security\] ([A-Z]+-\d+-\d+):/)
-      if (match) {
-        const vulnId = match[1]
-        // If this vulnerability is not in the current scan, close it
-        if (!currentVulnIds.has(vulnId)) {
-          await closeCveIssue(octokit, owner, repo, issue.number, vulnId)
-          results.push({
-            issueNumber: issue.number,
-            issueUrl: issue.html_url,
-            vulnerabilitiesFound: false,
-          })
-        }
-      }
+  for (const issue of await listOpenIssues(octokit, owner, repo)) {
+    const vulnId = /^\[Security\] (\S+):/.exec(issue.title)?.[1]
+    if (vulnId && isReport(issue) && !currentVulnIds.has(vulnId)) {
+      await closeCveIssue(octokit, owner, repo, issue.number, vulnId)
+      results.push({
+        issueNumber: issue.number,
+        issueUrl: issue.html_url,
+        vulnerabilitiesFound: false,
+      })
     }
-  } catch (error) {
-    console.warn('Failed to check for resolved vulnerabilities:', error)
   }
 
   return results

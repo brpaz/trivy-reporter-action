@@ -96,6 +96,14 @@ describe('parseTrivyReport', () => {
     )
   })
 
+  it('should accept a clean scan that omits Results', async () => {
+    vi.mocked(fs.readFile).mockResolvedValue('{ "SchemaVersion": 2 }')
+
+    const result = await parseTrivyReport('/path/to/report.json')
+
+    expect(result.Results).toEqual([])
+  })
+
   it('should handle Results with no Vulnerabilities', async () => {
     const mockReport = {
       Results: [

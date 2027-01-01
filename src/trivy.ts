@@ -37,11 +37,14 @@ export async function parseTrivyReport(
     const fileContents = await fs.readFile(reportPath, 'utf-8')
 
     // Parse the JSON
-    const report = JSON.parse(fileContents) as TrivyReport
+    const report = JSON.parse(fileContents)
 
-    // Validate that Results field exists
+    // Trivy omits Results when a scan finds no targets
     if (!report.Results) {
-      throw new Error('Invalid Trivy report: missing Results field')
+      if (!report.SchemaVersion) {
+        throw new Error('Invalid Trivy report: missing Results field')
+      }
+      return { ...report, Results: [] }
     }
 
     // Ensure Results is an array (even if empty)

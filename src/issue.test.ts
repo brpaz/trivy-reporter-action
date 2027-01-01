@@ -11,6 +11,14 @@ import type { TrivyReport } from './trivy.js'
 
 // Mock GitHub client
 const mockOctokit = {
+  paginate: vi.fn(async (method: any, params: any) => {
+    const { data } = await method(params)
+    return data.map((issue: any) => ({
+      user: { type: 'Bot' },
+      body: '[Trivy](https://trivy.dev/)',
+      ...issue,
+    }))
+  }),
   rest: {
     issues: {
       listForRepo: vi.fn(),
@@ -699,5 +707,69 @@ describe('createOrUpdateIssue - per-cve mode', () => {
         state: 'closed',
       }),
     )
+  })
+})
+
+describe('issue lookup and rendering', () => {
+  const report: TrivyReport = {
+    Results: [
+      {
+        Target: 'x',
+        Class: 'os-pkgs',
+        Type: 'alpine',
+        Vulnerabilities: [
+          {
+            VulnerabilityID: 'CVE-2024-1',
+            PkgName: 'p',
+            InstalledVersion: '1',
+            FixedVersion: '2',
+            Severity: 'HIGH',
+            Title: 't',
+            Description: 'a\nb | c',
+            References: [],
+          },
+        ],
+      },
+    ],
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('closes resolved issues whatever the ID format', async () => {
+    mockOctokit.rest.issues.listForRepo.mockResolvedValue({
+      data: [{ number: 2, title: '[Security] GHSA-9jrq-w75r-8gcw: old' }],
+    })
+    mockOctokit.rest.issues.create.mockResolvedValue({
+      data: { number: 3, html_url: 'url' },
+    })
+
+    await createOrUpdateIssue(
+      mockOctokit as any,
+      'o',
+      'r',
+      report,
+      'T',
+      [],
+      'per-cve',
+    )
+
+    expect(mockOctokit.rest.issues.update).toHaveBeenCalledWith(
+      expect.objectContaining({ issue_number: 2, state: 'closed' }),
+    )
+  })
+
+  it('does not create an issue when the lookup fails', async () => {
+    mockOctokit.rest.issues.listForRepo.mockRejectedValue(new Error('boom'))
+
+    await expect(
+      createOrUpdateIssue(mockOctokit as any, 'o', 'r', report, 'T'),
+    ).rejects.toThrow('boom')
+    expect(mockOctokit.rest.issues.create).not.toHaveBeenCalled()
+  })
+
+  it('keeps multi-line descriptions inside their table cell', () => {
+    expect(generateMarkdownReport(report)).toContain('a b \\| c |')
   })
 })
