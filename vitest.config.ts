@@ -9,9 +9,10 @@ export default defineConfig({
       reporter: ['text-summary', 'html', 'clover'],
       reportsDirectory: 'reports/coverage',
     },
-    reporters: ['default', 'html', 'github-actions'],
-    outputFile: {
-      html: 'reports/tests/index.html',
-    },
+    reporters: [
+      'default',
+      ['html', { outputDir: 'reports/tests' }],
+      'github-actions',
+    ],
   },
 })

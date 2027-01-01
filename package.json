@@ -46,28 +46,26 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@actions/core": "^1.11.1",
-    "@actions/github": "^6.0.1"
+    "@actions/core": "^3.0.1",
+    "@actions/github": "^9.1.1"
   },
   "devDependencies": {
-    "@commitlint/config-conventional": "^20.0.0",
-    "@eslint/js": "^9.39.1",
-    "@tsconfig/node24": "^24.0.1",
-    "@types/node": "^24.10.0",
-    "@vitest/coverage-v8": "^4.0.8",
-    "@vitest/ui": "^4.0.8",
-    "acorn": "^8.15.0",
-    "commitlint": "^20.1.0",
-    "esbuild": "^0.25.12",
-    "eslint": "^9.39.1",
-    "eslint-config-prettier": "^10.1.8",
-    "husky": "^9.0.11",
-    "lint-staged": "^16.2.6",
-    "prettier": "^3.2.5",
-    "tsdown": "^0.16.1",
-    "typescript": "^5.4.5",
-    "typescript-eslint": "^8.46.3",
-    "vitepress": "^1.6.4",
-    "vitest": "^4.0.8"
-  }
+    "@commitlint/config-conventional": "^21.3.0",
+    "@eslint/js": "^10.0.1",
+    "@tsconfig/node24": "^24.0.6",
+    "@types/node": "^24.19.5",
+    "@vitest/coverage-v8": "^5.1.2",
+    "@vitest/ui": "^5.1.2",
+    "commitlint": "^21.3.0",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.3.0",
+    "husky": "^9.1.7",
+    "lint-staged": "^17.7.1",
+    "prettier": "^3.10.3",
+    "tsdown": "^0.23.13",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.79.0",
+    "vitest": "^5.1.2"
+  },
+  "packageManager": "pnpm@12.31.0"
 }

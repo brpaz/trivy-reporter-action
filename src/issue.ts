@@ -1,5 +1,7 @@
 import { type TrivyReport, type TrivyVulnerability } from './trivy.js'
-import { GitHub } from '@actions/github/lib/utils.js'
+import type { getOctokit } from '@actions/github'
+
+type Octokit = ReturnType<typeof getOctokit>
 
 // GitHub issue body size limit (leaving some buffer)
 const MAX_ISSUE_BODY_SIZE = 60000
@@ -194,7 +196,7 @@ export function aggregateVulnerabilities(
  * Search for an existing CVE issue by vulnerability ID
  */
 async function findExistingCveIssue(
-  octokit: InstanceType<typeof GitHub>,
+  octokit: Octokit,
   owner: string,
   repo: string,
   vulnId: string,
@@ -332,7 +334,7 @@ function createCveIssueTitle(vuln: AggregatedVulnerability): string {
  * Create or update a single CVE issue
  */
 async function createOrUpdateCveIssue(
-  octokit: InstanceType<typeof GitHub>,
+  octokit: Octokit,
   owner: string,
   repo: string,
   vuln: AggregatedVulnerability,
@@ -396,7 +398,7 @@ async function createOrUpdateCveIssue(
  * Close a CVE issue that no longer has vulnerabilities
  */
 async function closeCveIssue(
-  octokit: InstanceType<typeof GitHub>,
+  octokit: Octokit,
   owner: string,
   repo: string,
   issueNumber: number,
@@ -499,7 +501,7 @@ export type IssueResult = {
  * Search for an existing issue with the given title
  */
 async function findExistingIssue(
-  octokit: InstanceType<typeof GitHub>,
+  octokit: Octokit,
   owner: string,
   repo: string,
   issueTitle: string,
@@ -534,7 +536,7 @@ async function findExistingIssue(
  * @returns Issue result or array of issue results
  */
 export async function createOrUpdateIssue(
-  octokit: InstanceType<typeof GitHub>,
+  octokit: Octokit,
   owner: string,
   repo: string,
   trivyReport: TrivyReport,
@@ -568,7 +570,7 @@ export async function createOrUpdateIssue(
  * Handle per-CVE issue mode
  */
 async function handlePerCveMode(
-  octokit: InstanceType<typeof GitHub>,
+  octokit: Octokit,
   owner: string,
   repo: string,
   trivyReport: TrivyReport,
@@ -631,7 +633,7 @@ async function handlePerCveMode(
  * Handle single issue mode (original behavior)
  */
 async function handleSingleMode(
-  octokit: InstanceType<typeof GitHub>,
+  octokit: Octokit,
   owner: string,
   repo: string,
   trivyReport: TrivyReport,

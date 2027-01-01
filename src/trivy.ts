@@ -54,13 +54,19 @@ export async function parseTrivyReport(
     if (error instanceof Error) {
       // Handle specific error types
       if ('code' in error && error.code === 'ENOENT') {
-        throw new Error(`Trivy report file not found: ${reportPath}`)
+        throw new Error(`Trivy report file not found: ${reportPath}`, {
+          cause: error,
+        })
       }
       if (error.name === 'SyntaxError') {
-        throw new Error(`Invalid JSON in Trivy report file: ${reportPath}`)
+        throw new Error(`Invalid JSON in Trivy report file: ${reportPath}`, {
+          cause: error,
+        })
       }
       // Re-throw other errors with context
-      throw new Error(`Failed to parse Trivy report: ${error.message}`)
+      throw new Error(`Failed to parse Trivy report: ${error.message}`, {
+        cause: error,
+      })
     }
     throw error
   }
