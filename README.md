@@ -1,8 +1,16 @@
-# Trivy Reporter Action
+<div align="center">
+
+# trivy-reporter-action
+
+[![CI](https://img.shields.io/github/actions/workflow/status/brpaz/trivy-reporter-action/ci.yml?branch=main&label=CI&logo=github&style=for-the-badge)](https://github.com/brpaz/trivy-reporter-action/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/brpaz/trivy-reporter-action?style=for-the-badge)](./LICENSE)
+[![Release](https://img.shields.io/github/v/release/brpaz/trivy-reporter-action?style=for-the-badge)](https://github.com/brpaz/trivy-reporter-action/releases/latest)
+
+</div>
 
 > A GitHub Action to manage [Trivy](https://trivy.dev/) security reports using GitHub Issues.
 
-## Features
+## ✨ Features
 
 - Reports vulnerabilities, misconfigurations and secrets from Trivy JSON output. Secret values are never printed.
 - One consolidated issue, or one issue per finding ID.
@@ -11,20 +19,16 @@
 - Filters by severity and fix availability, and can fail the job.
 - Writes the report to the job summary, or comments on pull requests.
 
-## Example Report
+## 📸 Example report
 
 ![Screenshot](./docs/assets/report_screenshot.png)
 
 > [!TIP]
 > To check an example of the generated report, see [this issue](https://github.com/brpaz/trivy-reporter-action/issues/1).
 
-## Getting Started
+## 🚀 Getting started
 
-This GitHub Action reads the JSON output from a Trivy vulnerability scan and creates or updates a GitHub Issue with the security report. It helps you keep track of vulnerabilities found in your projects directly within GitHub.
-
-### Usage
-
-To use this action, include it after running the Trivy vulnerability scanner in your GitHub Actions workflow. Below is an example workflow configuration:
+Run the action after the Trivy scan:
 
 ```yaml
 name: 'Test'
@@ -61,6 +65,8 @@ jobs:
           labels: 'security,trivy'
 ```
 
+## Usage
+
 ### Inputs
 
 | Input                | Description                                                                                                                   | Default                 |
@@ -88,18 +94,32 @@ jobs:
 
 Set `pr-comment: true` and grant `pull-requests: write`. Pull requests from forks get a read-only token, so the action logs a warning instead of commenting.
 
-## Contributing
+## 🤝 Contributing
 
-All contributions are welcome!
+All contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
-Please read the [CONTRIBUTING.md](CONTRIBUTING.md) file for details on how to contribute.
+## 🫶 Support
 
-## Contact
+If this project is useful to you, you can help by:
 
-- 📧 **Email**: [oss@brunopaz.dev](mailto:oss@brunopaz.dev)
-- 🐞 **Issues**: [GitHub Issues](https://github.com/brpaz/trivy-reporter-action/issues)
-- 🖇️ **Source**: [https://github.com/brpaz/trivy-reporter-action}](https://github.com/brpaz/trivy-reporter-action)
+- Giving it a ⭐ on GitHub
+- [Reporting bugs and suggesting features](https://github.com/brpaz/trivy-reporter-action/issues)
+- [Contributing a pull request](CONTRIBUTING.md)
+- Sponsoring its development
 
-## License
+<div align="center">
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+[![Sponsor on GitHub](https://img.shields.io/badge/Sponsor-db61a2?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/brpaz)
+[![Buy Me A Coffee](https://img.shields.io/badge/Buy_Me_A_Coffee-ffdd00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://www.buymeacoffee.com/Z1Bu6asGV)
+
+</div>
+
+## 📃 License
+
+This project is licensed under the MIT license - see the [LICENSE](LICENSE) file for details.
+
+## 📩 Contact
+
+- **Email:** [oss@brunopaz.dev](mailto:oss@brunopaz.dev)
+- **Issues:** [GitHub Issues](https://github.com/brpaz/trivy-reporter-action/issues)
+- **Source:** [https://github.com/brpaz/trivy-reporter-action](https://github.com/brpaz/trivy-reporter-action)

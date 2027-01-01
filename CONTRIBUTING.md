@@ -1,112 +1,94 @@
 # Contributing to trivy-reporter-action
 
-This document outlines the guidelines and best practices for contributing to the project. Please take a moment to read through it before submitting a pull request.
+Thank you for taking the time to contribute to trivy-reporter-action.
 
-## Ways to Contribute
+## Ways to contribute
 
-Contributions can take many forms, not just code. Here are some ways you can contribute:
-- Reporting bugs or suggesting features by opening issues.
-- Submitting pull requests with bug fixes or new features.
-- Improving documentation.
-- Reviewing and providing feedback on existing pull requests.
-- Helping other users in the community.
+- Report a bug or suggest a feature in the [issues](https://github.com/brpaz/trivy-reporter-action/issues). Search the existing ones first.
+- Improve the documentation.
+- Send a pull request. Open an issue before starting a large change.
 
-## Setup the Development Environment
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
-### Pre-requisites
+## Getting started
 
-This project uses [Devenv](https://devenv.sh/) to provide a self-contained development environment using the power of [Nix](https://nixos.org/).
+This project uses [devenv](https://devenv.sh/), which defines the tools, runtimes and Git hooks in `devenv.nix` using [Nix](https://nixos.org/). Everyone gets the same versions, pinned in `devenv.lock`, without installing them one by one or changing what is already on the system. It is the recommended way to work on the project.
 
-While you could install the dependencies directly on your system if you like, using Devenv is the recommended away for the best possible experience.
+### Prerequisites
 
-To install Devenv, follow the instructions at [devenv.sh](https://devenv.sh/getting-started/).
+- [devenv](https://devenv.sh/getting-started/)
+- [direnv](https://direnv.net/docs/installation.html), optional: loads the environment when you enter the folder
 
-[Direnv](https://direnv.net/) is also recommended. Direnv allows to automatically load the Devenv environment when you `cd` into the project directory, as well as simplify the management of project level environment variables. Follow the instructions at [direnv.net](https://direnv.net/docs/installation.html) to install Direnv and to integrate it with your shell.
-
-### Running the Development Environment
+### Setup
 
 ```bash
 git clone https://github.com/brpaz/trivy-reporter-action.git
-cd github-action-ts-template
+cd trivy-reporter-action
 direnv allow
 ```
 
-A devenv shell should be automatically loaded, after running `direnv allow`.
+The shell provides the tools, installs the dependencies and sets up the Git hooks. Without direnv, open it with `devenv shell`.
 
-You can verify that you are in the Devenv shell by checking the output of  `which node`. If you see a path like `/nix/store/.../bin/node`, then you are in the Devenv shell.
+### Alternatives
 
-If you are not using Direnv or if your shell was not automatically loaded for some reason, you can manually start the Devenv shell by running:
+If you cannot install devenv, use the dev container, which runs the same environment:
 
-```bash
-devenv shell
+- [GitHub Codespaces](https://codespaces.new/brpaz/trivy-reporter-action)
+- [DevPod](https://github.com/skevetter/devpod): `devpod up https://github.com/brpaz/trivy-reporter-action`
+
+## Commands
+
+| Command                           | Does                                  |
+| --------------------------------- | ------------------------------------- |
+| `pnpm build`                      | Bundles the action into `dist/`       |
+| `pnpm lint`                       | Lints the code                        |
+| `pnpm format:check`               | Checks the formatting                 |
+| `pnpm typecheck`                  | Checks the types                      |
+| `pnpm lint:fix` and `pnpm format` | Fix linting and formatting            |
+| `pnpm test`                       | Runs the tests, reports in `reports/` |
+| `pnpm lint:actions`               | Lints the GitHub Actions workflows    |
+
+The action runs from `dist/`, so commit it with every source change. CI fails when it is stale.
+
+Git hooks format and lint staged files and rebuild `dist/` on commit, check the commit message, and run the tests on push.
+
+## Commit guidelines
+
+This project uses the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) specification for commit messages. It keeps the history consistent and readable. A Git hook checks that each message follows this format:
+
+```text
+<type>(<optional scope>): <description>
 ```
 
-## Code quality Tools
+| Type          | Use for                                                   |
+| ------------- | --------------------------------------------------------- |
+| `feat`        | A new feature                                             |
+| `fix`         | A bug fix                                                 |
+| `perf`        | A performance improvement                                 |
+| `refactor`    | A code change that neither fixes a bug nor adds a feature |
+| `docs`        | Documentation only                                        |
+| `test`        | Tests only                                                |
+| `build`, `ci` | The build or the CI workflows                             |
+| `chore`       | Other maintenance                                         |
 
-This project uses several code quality tools to ensure that the codebase remains clean, consistent, and maintainable:
+A breaking change is marked with `!`, as in `feat!: drop the old API`, or with a `BREAKING CHANGE:` footer. Each commit should contain a single change.
 
-- [ESLint](https://eslint.org/): A linter for identifying and reporting on patterns found in ECMAScript/JavaScript code.
-- [Prettier](https://prettier.io/): An opinionated code formatter
-- [Actionlint](https://github.com/rhysd/actionlint): A linter for GitHub Actions workflow files
+## Pull requests
 
-## Building the Project
+External contributors fork the repository and open the pull request from a branch based on `main`. Pull request titles follow the same Conventional Commits format, and the description explains what changes and why.
 
-To build the project, run the following command in the Devenv shell:
+Add at least one of these labels: `feature`, `enhancement`, `bug`, `docs`, `dependencies`, `security` or `chore`.
 
-```bash
-pnpm build
-```
+Before asking for a review:
 
-This will compile the TypeScript source code and generate the output files in the `dist/` directory.
+- Tests cover the change and pass
+- Input and output changes are in `action.yml` and `README.md`
+- `dist/` is rebuilt
 
-> [!IMPORTANT] Committing dist folder
-> Unlike most projects, GitHub Actions require the compiled files to be present in the repository, as they are not built during runtime. Therefore, please ensure that the `dist/` directory is included in your commits when making changes to the codebase.
+## Releases
 
-### Git Commit Hooks
+A push to `main` updates the draft release, grouped by pull request label. Publishing the draft releases the version, updates the changelog and moves the major version tag.
 
-This project uses [Husky](https://typicode.github.io/husky/#/) to manage Git commit hooks. Husky hooks are automatically installed when you start the Devenv shell.
+## License
 
-## Conventional Commits
-
-This project follows the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) specification for commit messages. This helps to keep a consistent commit history and makes it easier to generate changelogs.
-
-When writing commit messages, please use the following format:
-
-```
-<type>([optional scope]): <description>
-```
-
-Where `<type>` is one of the following:
-- `feat`: A new feature
-- `fix`: A bug fix
-- `docs`: Documentation changes
-- `ci`: Changes to CI configuration files and scripts
-- `refactor`: Code changes that neither fix a bug nor add a feature
-- `test`: Adding or updating tests
-- `chore`: Changes to the build process or auxiliary tools and libraries.
-
-[Commitlint](https://keisukeyamashita.github.io/commitlint-rs/) is used to enforce these rules on commit messages.
-
-We know that sometimes during development, it can be cumbersome to follow these rules strictly. That´s why we only enforce commit message linting on `git push` operations, via the `pre-push` Git hook. This way, you can make as many local commits as you want, and only need to ensure that the commit messages are valid when pushing your changes to the remote repository.
-
-## Pull Request Guidelines
-
-When submitting a pull request, please ensure that:
-- Your code follows the project's coding style and conventions.
-- You have added tests for any new functionality or bug fixes.
-- All tests pass.
-- Your pull request description clearly explains the changes you have made and the reasons for them.
-- Your branch is up to date with the main branch.
-- Your commit messages follow the Conventional Commits specification.
-- You have linked any related issues in the pull request description.
-- You have requested reviews from relevant team members.
-- You have addressed any feedback provided during the review process.
-- You have squashed your commits into logical units, if necessary.
-
-## Review Process
-
-All pull requests will be reviewed by at least one other team member. The reviewer will check for code quality, adherence to project guidelines, and overall functionality. They may request changes or provide feedback before the pull request can be merged.
-
-## Release Process
-
-Releases are created using GitHub Releases. The release process is automated using GitHub Actions and [Release Drafter](https://github.com/release-drafter/release-drafter).
+Contributions are licensed under the project's [MIT license](LICENSE).
